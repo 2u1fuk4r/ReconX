@@ -1,5 +1,7 @@
 # Walkthrough — local lab (`harbor.lab:8088`)
 
+> Recorded with ReconX v9.4. The report screens below show the v9 layout; v10 changed the theme and added the executive summary, posture and threat-intelligence sections.
+
 This is one finished run against the local lab, not a third-party target.
 The command was:
 
