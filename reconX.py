@@ -58,6 +58,7 @@ class C:
 # What the operator sees. The binary name stays in the log file and on disk;
 # the console, the progress line and Scan Center say what the step is doing.
 from reconx_labels import public_activity as _public_activity, public_text as _public_text
+from reconx_scope import Scope
 
 
 def info(m):  print(f"{C.BLUE}[*]{C.RESET} {_public_text(m)}", flush=True)
@@ -556,7 +557,7 @@ def stage(n, t):
 # ── Constants ─────────────────────────────────────────────────────────────────
 BASE_DIR = Path(__file__).parent
 CFG_FILE = BASE_DIR / "config.yaml"
-VERSION = "9.5"
+VERSION = "10.0"
 ANSI_RE  = re.compile(r"\x1b\[[0-9;]*m")
 
 def strip_ansi(s: str) -> str:
@@ -806,7 +807,6 @@ def load_config(path=None):
             "tor_max_rotations_per_stage": 5,
             "tor_control_password": "",
             "user_agent_rotation": True,
-            "respect_scope": True,
             "max_subdomains": 5000,
             "enable_crtsh_fallback": True,
             "enable_screenshots": False,
@@ -819,7 +819,12 @@ def load_config(path=None):
             "xss_verify_max_checks": 60,
             "xss_verify_budget_sec": 3600,
         },
-        "api_keys": {"anthropic": ""},
+        "api_keys": {"anthropic": "", "virustotal": "", "otx": "", "urlscan": "", "abusech": ""},
+        "scope": {"include": [], "exclude": []},
+        "posture": {"max_hosts": 60, "workers": 8, "legacy_tls": True, "email": True},
+        "cti": {"enabled": True, "max_ips": 40},
+        "zap": {"path": "", "max_minutes": 60, "spider_minutes": 5, "ajax_spider": False,
+                "strength": "medium", "threads_per_host": 4, "delay_ms": 0, "max_seed_urls": 300},
         "tools": {
             "nuclei_severity": "critical,high,medium,low",
             "nuclei_templates": "",
@@ -901,7 +906,6 @@ def load_config(path=None):
             "crtsh_timeout": 20,
             "chaos_enabled": False,
             "dnsx_enabled": True,
-            "asn_lookup": True,
             "report_title": "ReconX Professional Report",
             "report_author": "",
         },
@@ -998,6 +1002,13 @@ def _write_default_config_yaml(p: Path, cfg: dict) -> None:
     t = cfg.get("tools", {})
     _ai = cfg.get("ai", {}) or {}
     _ak = cfg.get("api_keys", {}) or {}
+    _sc = cfg.get("scope", {}) or {}
+    _po = cfg.get("posture", {}) or {}
+    _ct = cfg.get("cti", {}) or {}
+    _zp = cfg.get("zap", {}) or {}
+
+    def _ylist(v):
+        return "[" + ", ".join(_yq(x) for x in (v or [])) + "]"
     _tkeys = ", ".join(sorted(T))
     # Write the effective table out commented, so the file documents both the
     # current value and the knob, without silently pinning anything.
@@ -1053,6 +1064,48 @@ api_keys:
   # Used by the AI analyst (reconx_ai.py). Leave empty and export
   # ANTHROPIC_API_KEY instead if you prefer to keep keys out of files.
   anthropic: {_yq(_ak.get('anthropic', ''))}
+  # Threat intelligence (stage 17). All optional: Shodan InternetDB, Team Cymru,
+  # OTX, urlscan and RDAP work without a key. Env: RECONX_VT_KEY,
+  # RECONX_OTX_KEY, RECONX_URLSCAN_KEY, RECONX_ABUSECH_KEY.
+  virustotal: {_yq(_ak.get('virustotal', ''))}
+  otx: {_yq(_ak.get('otx', ''))}
+  urlscan: {_yq(_ak.get('urlscan', ''))}
+  abusech: {_yq(_ak.get('abusech', ''))}
+
+# Engagement scope. The target and its subdomains are always in scope.
+# Rules: host, *.domain, host/path, CIDR, or re:<regex on the full URL>.
+# --scope / --exclude add to these lists for one run.
+scope:
+  include: {_ylist(_sc.get('include'))}
+  exclude: {_ylist(_sc.get('exclude'))}
+
+# Stage 16: security headers, cookie flags, TLS certificate and protocols,
+# SPF / DMARC. One GET per live origin and one handshake per HTTPS host.
+posture:
+  max_hosts: {_po.get('max_hosts', 60)}
+  workers: {_po.get('workers', 8)}
+  legacy_tls: {str(_po.get('legacy_tls', True)).lower()}
+  email: {str(_po.get('email', True)).lower()}
+
+# Stage 17: passive threat intelligence. The domain and its public IPs are
+# sent to the sources above; set enabled: false where that is not allowed.
+cti:
+  enabled: {str(_ct.get('enabled', True)).lower()}
+  max_ips: {_ct.get('max_ips', 40)}
+
+# Stage 18: OWASP ZAP active scan, run from Scan Center or with -s 18. It
+# sends attack payloads and submits forms: authorized targets only. With
+# credentials (--login-user/--login-pass, the Scan Center form, or the prompt)
+# ZAP finds the login form itself and scans the pages behind it.
+zap:
+  path: "{_zp.get('path', '')}"          # empty = zaproxy on PATH or /usr/share/zaproxy
+  max_minutes: {_zp.get('max_minutes', 60)}           # active-scan time cap
+  spider_minutes: {_zp.get('spider_minutes', 5)}
+  ajax_spider: {str(_zp.get('ajax_spider', False)).lower()}         # headless Firefox crawl for JS-heavy apps
+  strength: {_zp.get('strength', 'medium')}          # low | medium | high | insane
+  threads_per_host: {_zp.get('threads_per_host', 4)}
+  delay_ms: {_zp.get('delay_ms', 0)}                 # pause between requests
+  max_seed_urls: {_zp.get('max_seed_urls', 300)}         # ReconX URLs handed to ZAP
 
 # Claude-backed review of the finished scan. After the pipeline ends, ReconX
 # starts a localhost bridge and opens the report through it, so the report's
@@ -1187,6 +1240,26 @@ def setup_logger(log_file):
     fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
     log.addHandler(fh)
     return log
+
+def _extend_tool_path():
+    """`go install` and `pip install --user` put binaries in ~/go/bin and
+    ~/.local/bin. A shell that never sourced the profile line install.sh
+    suggests (cron, sudo, the report bridge) does not have them on PATH, and
+    the tool then reads as "not installed" although it is on disk."""
+    home = Path.home()
+    extra = [home / "go" / "bin", home / ".local" / "bin"]
+    gopath = (os.environ.get("GOPATH") or "").strip()
+    if gopath:
+        extra.insert(0, Path(gopath.split(os.pathsep)[0]) / "bin")
+    parts = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    for d in extra:
+        if d.is_dir() and str(d) not in parts:
+            parts.append(str(d))
+    os.environ["PATH"] = os.pathsep.join(parts)
+
+
+_extend_tool_path()
+
 
 def tool_exists(name):
     return shutil.which(name) is not None
@@ -1486,6 +1559,17 @@ class _IS:
     _watcher_started = False
     _last_sigint = 0.0
     _notice      = ""
+    # True while run_cmd(skip_alone=True) runs a tool that is one of several
+    # independent sources (gau then katana, subfinder then assetfinder): one
+    # Ctrl+C stops that tool and the stage moves on to the next one.
+    _skip_alone  = False
+    # Ctrl+C count. run_cmd compares it before and after a run so a tool the
+    # user stopped is not retried.
+    presses      = 0
+    # Labels of skip_alone tools stopped with Ctrl+C in the current stage. The
+    # driver copies them into the stage summary so the report says the stage's
+    # data lacks them; reset() clears the list for the next stage.
+    skipped_tools = []
     DOUBLE_TAP_SEC = 2.0
 
     @classmethod
@@ -1502,6 +1586,7 @@ class _IS:
         # declined y/n prompt), so it clears both flags.
         cls.reset_op()
         cls.reset_stage()
+        cls.skipped_tools = []
 
     @classmethod
     def op_skip(cls):
@@ -1529,13 +1614,17 @@ class _IS:
         if cls._hard:
             return
         now = time.time()
+        cls.presses += 1
+        cls._op_skip = True
         if now - cls._last_sigint <= cls.DOUBLE_TAP_SEC:
             cls._hard = True
+            cls._stage_skip = True
             cls._notice = "hard"
+        elif cls._skip_alone:
+            cls._notice = "tool"
         else:
+            cls._stage_skip = True
             cls._notice = "skip"
-        cls._op_skip = True
-        cls._stage_skip = True
         cls._last_sigint = now
         cls._raw_sigint.set()
 
@@ -1556,6 +1645,11 @@ class _IS:
                     if note == "hard":
                         print(f"{C.RED}{C.BOLD}[✗] Ctrl+C again — stopping. Checkpointing and "
                               f"building a report from what was collected...{C.RESET}", flush=True)
+                    elif note == "tool":
+                        print(f"{C.YELLOW}{C.BOLD}[!] Ctrl+C — skipping this tool.{C.RESET} "
+                              f"{C.DIM}What it collected is kept; the stage continues with the "
+                              f"next tool. Press Ctrl+C again within {cls.DOUBLE_TAP_SEC:.0f}s "
+                              f"to stop the scan.{C.RESET}", flush=True)
                     elif note == "skip":
                         print(f"{C.YELLOW}{C.BOLD}[!] Ctrl+C — skipping this stage.{C.RESET} "
                               f"{C.DIM}Everything collected so far is saved; the pipeline continues "
@@ -1797,7 +1891,7 @@ class _TorManager:
                         break
                     time.sleep(0.5)
                 if not bootstrapped:
-                    warn("Tor 30s icinde bootstrap olamadi — otomatik IP rotasyonu devre disi")
+                    warn("Tor did not bootstrap within 30s — automatic IP rotation disabled")
                     self.stop()
                     self._start_failed = True
                     return False
@@ -1811,7 +1905,7 @@ class _TorManager:
                 ok(f"Tor ready — blocked requests will now go through socks5h://127.0.0.1:{self.socks_port}")
                 return True
             except Exception as e:
-                warn(f"Tor baslatilamadi: {e} — otomatik IP rotasyonu devre disi")
+                warn(f"Tor failed to start: {e} — automatic IP rotation disabled")
                 if self.log:
                     self.log.warning(f"Tor start failed: {e}")
                 self.stop()
@@ -1822,8 +1916,8 @@ class _TorManager:
         if not self.ensure_started():
             return False
         if self.rotations_this_stage >= self.max_rotations:
-            warn(f"Tor rotasyon limiti asildi (max={self.max_rotations}/stage) — "
-                 f"rotasyon yapilmadan devam ediliyor")
+            warn(f"Tor rotation limit reached (max={self.max_rotations}/stage) — "
+                 f"continuing without rotation")
             return False
         if (time.time() - self._last_rotation_ts) < 10:
             return False  # Tor kendi NEWNYM'ini zaten ~10s'de bir sinirliyor
@@ -1837,7 +1931,7 @@ class _TorManager:
             time.sleep(2)  # yeni devrenin kurulmasi icin kisa bekleme
             return True
         except Exception as e:
-            warn(f"Tor NEWNYM sinyali basarisiz: {e}")
+            warn(f"Tor NEWNYM signal failed: {e}")
             return False
 
     def stop(self):
@@ -1933,41 +2027,41 @@ def apply_timeout_overrides(cfg: dict) -> list:
 
 # ── Tecknoloji risk agirlik tablosu (stage 11) ────────────────────────────────
 _TECH_RISK = [
-    (r"wordpress",              40, "CMS — eklenti/tema yuzeyi genis, cok saldiri yuzeyi"),
-    (r"joomla",                 32, "CMS — eklenti zafiyetleri yaygin"),
-    (r"drupal",                 32, "CMS — core/module zafiyetleri"),
-    (r"phpmyadmin",             50, "DB yonetim arayuzu — brute/loophole hedefi"),
-    (r"adminer",                50, "Tek dosya DB yonetim — niche hedef"),
-    (r"php\b",                  30, "PHP backend — eski surumler riskli"),
-    (r"laravel",                30, "PHP framework — debug/public key riskleri"),
-    (r"django",                 28, "Python framework — SECRET_KEY/DEBUG riski"),
+    (r"wordpress",              40, "CMS — large plugin/theme attack surface"),
+    (r"joomla",                 32, "CMS — extension vulnerabilities are common"),
+    (r"drupal",                 32, "CMS — core/module vulnerabilities"),
+    (r"phpmyadmin",             50, "DB admin interface — brute-force/auth-bypass target"),
+    (r"adminer",                50, "Single-file DB admin — often left exposed"),
+    (r"php\b",                  30, "PHP backend — old versions are risky"),
+    (r"laravel",                30, "PHP framework — debug mode/APP_KEY exposure"),
+    (r"django",                 28, "Python framework — SECRET_KEY/DEBUG exposure"),
     (r"flask",                  24, "Python micro-framework — SECRET_KEY"),
     (r"node\.js|nodejs",        26, "Node.js runtime"),
     (r"express",                22, "Node.js framework — header/route misconfig"),
-    (r"java",                   24, "Java backend — eski surumler (log4j vb.) riskli"),
+    (r"java",                   24, "Java backend — old versions (log4j etc.) are risky"),
     (r"spring",                 30, "Spring framework — Actuator/SpEL"),
-    (r"struts",                 40, "Apache Struts — RCE Gecmisi (CVE arastirilmali)"),
-    (r"log4j",                  46, "Log4Shell ailesi — eski surumler kritik RCE"),
-    (r"tomcat",                 30, "Servlet kapsayici — manager/exploit yuzeyi"),
-    (r"jenkins",                48, "CI/CD — script console/ACL riski yuksek"),
-    (r"gitlab",                 42, "Kod barindirma — auth/RCE gecmisi"),
-    (r"confluence",             38, "Atlassian wiki — CVE yuzeyi zengin"),
-    (r"elasticsearch",          34, "ES — gpgz auth + Kibana RCE kombinasyonu"),
-    (r"kibana",                 34, "Vis. panel — eski surum RCE"),
-    (r"grafana",                34, "Panel — auth bypass/SQLi gecmisi"),
-    (r"cpanel",                 42, "Panel — auth/ecsploit hedefi"),
-    (r"plesk",                  40, "Panel — genis saldiri yuzeyi"),
-    (r"apache",                 10, "Web sunucusu — misconfig/alt dizinler"),
-    (r"nginx",                   8, "Web sunucusu — ters proxy config"),
-    (r"iis",                    12, "Microsoft web sunucusu — legacy handlerlar"),
-    (r"jquery",                  5, "JS kutuphanesi — eski surum <3.5 XSS"),
-    (r"angular",                10, "JS framework — template injection riski"),
-    (r"react",                   6, "JS framework — genel guvenli, ama client-secret riski"),
+    (r"struts",                 40, "Apache Struts — RCE history (check CVEs)"),
+    (r"log4j",                  46, "Log4Shell family — critical RCE in old versions"),
+    (r"tomcat",                 30, "Servlet container — manager app surface"),
+    (r"jenkins",                48, "CI/CD — script console/ACL risk is high"),
+    (r"gitlab",                 42, "Code hosting — auth/RCE history"),
+    (r"confluence",             38, "Atlassian wiki — long CVE history"),
+    (r"elasticsearch",          34, "Elasticsearch — unauthenticated access, Kibana RCE chain"),
+    (r"kibana",                 34, "Dashboard — RCE in old versions"),
+    (r"grafana",                34, "Dashboard — auth bypass/SQLi history"),
+    (r"cpanel",                 42, "Hosting panel — auth/exploit target"),
+    (r"plesk",                  40, "Hosting panel — large attack surface"),
+    (r"apache",                 10, "Web server — misconfig/exposed directories"),
+    (r"nginx",                   8, "Web server — reverse proxy config"),
+    (r"iis",                    12, "Microsoft web server — legacy handlers"),
+    (r"jquery",                  5, "JS library — XSS in versions <3.5"),
+    (r"angular",                10, "JS framework — template injection risk"),
+    (r"react",                   6, "JS framework — safe by default; watch for client-side secrets"),
     (r"vue",                     5, "JS framework"),
-    (r"bootstrap",               3, "CSS framework — dusuk risk"),
+    (r"bootstrap",               3, "CSS framework — low risk"),
     (r"next\.js|nextjs",          18, "Next.js — SSR/route leakage, .env exposure"),
     (r"nuxt",                     16, "Nuxt.js — SSR config exposure"),
-    (r"graphql",                  38, "GraphQL — introspection / batching / DoS riski"),
+    (r"graphql",                  38, "GraphQL — introspection / batching abuse"),
     (r"swagger|openapi",          36, "API docs — endpoint enumeration, auth bypass"),
     (r"oauth|saml|oidc",          30, "Auth provider — token/redirect misconfig"),
     (r"aws|amazon",               34, "AWS — bucket/key exposure, metadata SSRF"),
@@ -2903,12 +2997,12 @@ def send_webhook_notification(cfg: dict, target: str, summary: dict) -> bool:
         r = client.post(url, **kw)
         ok_ = int(getattr(r, "status_code", 0) or 0) < 400
         if ok_:
-            ok("Webhook bildirimi gonderildi")
+            ok("Webhook notification sent")
         else:
-            warn(f"Webhook bildirimi basarisiz (HTTP {getattr(r, 'status_code', '?')})")
+            warn(f"Webhook notification failed (HTTP {getattr(r, 'status_code', '?')})")
         return ok_
     except Exception as e:
-        warn(f"Webhook bildirimi gonderilemedi: {e}")
+        warn(f"Webhook notification could not be sent: {e}")
         return False
 
 # ── Blind XSS OOB callback (interactsh) ────────────────────────────────────────
@@ -3549,6 +3643,11 @@ STAGE_TITLES = {
     11: "Tech-Based Prioritisation",
     12: "Extra Security Checks",
     13: "API Discovery",
+    14: "Network / Port Scan",
+    15: "Open Redirect",
+    16: "Security Posture",
+    17: "Threat Intelligence",
+    18: "ZAP Active Scan",
 }
 
 # Checkpoint files whose first lines are shown back to the operator when a
@@ -3571,6 +3670,30 @@ _STATE_STATUS_COLOR = {
     "skipped":     (C.DIM,     "SKIPPED"),
     "running":     (C.YELLOW,  "INTERRUPTED"),
 }
+
+
+_SECRET_FLAGS = ("--login-pass", "--cookie", "--login-extra-field")
+
+
+def _redact_argv(argv) -> list:
+    """argv as stored in state.json, with credential values masked."""
+    out, mask = [], False
+    for a in argv:
+        a = str(a)
+        if mask:
+            out.append("***")
+            mask = False
+            continue
+        flag, eq, _ = a.partition("=")
+        if flag in _SECRET_FLAGS:
+            if eq:
+                out.append(flag + "=***")
+            else:
+                out.append(a)
+                mask = True
+            continue
+        out.append(a)
+    return out
 
 
 class ScanState:
@@ -3598,7 +3721,7 @@ class ScanState:
             "interrupted": False,
             "finalized":   False,   # set once the run ends in a known way
             "interrupt_reason": "",
-            "argv":        list(argv or sys.argv[1:]),
+            "argv":        _redact_argv(argv or sys.argv[1:]),
             "stages":      {},
         }
 
@@ -3621,6 +3744,8 @@ class ScanState:
         """Atomic write — a crash mid-save can never corrupt the state file."""
         with self._lock:
             self.data["updated"] = datetime.now().isoformat(timespec="seconds")
+            if self.data.get("argv"):   # also cleans states written before v10
+                self.data["argv"] = _redact_argv(self.data["argv"])
             try:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 tmp = self.path.with_suffix(".json.tmp")
@@ -4382,19 +4507,42 @@ def _kill_tree(proc, grace: float = 3.0):
 
 def run_cmd(cmd, out_file=None, timeout=120, log=None, label="",
             silent=False, stream=False, retries=2, retry_delay=5, stdin_file=None,
-            cwd=None, job=None):
+            cwd=None, job=None, skip_alone=False):
+    """skip_alone: this tool is one of several independent sources in its
+    stage. Ctrl+C then stops only this tool instead of the whole stage."""
+    presses = _INT.presses
+    _INT._skip_alone = skip_alone
+    try:
+        return _run_cmd(cmd, out_file=out_file, timeout=timeout, log=log, label=label,
+                        silent=silent, stream=stream, retries=retries,
+                        retry_delay=retry_delay, stdin_file=stdin_file, cwd=cwd, job=job)
+    finally:
+        _INT._skip_alone = False
+        if skip_alone and _INT.presses != presses and not _INT.hard():
+            name = label or (cmd[0] if isinstance(cmd, (list, tuple)) and cmd else str(cmd).split()[0])
+            if name not in _INT.skipped_tools:
+                _INT.skipped_tools.append(name)
+
+
+def _run_cmd(cmd, out_file=None, timeout=120, log=None, label="",
+             silent=False, stream=False, retries=2, retry_delay=5, stdin_file=None,
+             cwd=None, job=None):
     # v8.8: stage_skip() zaten hard()'i de kapsar — "stage'i atla" secildiginde
     # bu stage'in KALAN cagrilari hic baslatilmadan atlanir (once baslatilip
     # hemen ardindan oldurulmesini beklemek yerine).
     if _INT.stage_skip():
         return False, ""
+    presses = _INT.presses
     _attempt = 0
     while True:
         _ok, _txt = _run_once(cmd, out_file=out_file, timeout=timeout,
                               log=log, label=label, silent=silent, stream=stream,
                               attempt=_attempt, stdin_file=stdin_file, cwd=cwd,
                               job=job)
-        if _INT.hard() or _INT.interrupted():
+        # _run_once clears the per-tool flag on return, so a Ctrl+C during the
+        # run shows up only as a changed press count. Retrying would restart
+        # the tool the user just stopped.
+        if _INT.hard() or _INT.interrupted() or _INT.presses != presses:
             return _ok, _txt
         file_lines = _count_lines(out_file) if (out_file and Path(out_file).exists() and Path(out_file).stat().st_size > 0) else 0
         stdout_lines = len([l for l in (_txt or "").splitlines() if l.strip()])
@@ -4427,6 +4575,8 @@ def run_cmd(cmd, out_file=None, timeout=120, log=None, label="",
         if log:
             log.warning(f"RETRY {_attempt}/{retries}: {lbl} — 0 lines")
         time.sleep(retry_delay)
+        if _INT.presses != presses:
+            return False, ""
         if out_file and Path(out_file).exists():
             try: Path(out_file).unlink()
             except: pass
@@ -4765,8 +4915,8 @@ def _stream_tool(cmd, timeout: int, log=None, label: str = "",
     if log:
         log.info(f"[STREAM] {cmd} | rc={rc[0]} | {elapsed}s | lines={total_lines[0]} | stalled={stalled[0]}")
     if stalled[0]:
-        warn(f"{spin_label} ASKIDA KALDI ({elapsed}s, {stall_timeout}s ilerlemesiz) — "
-             f"durduruldu, sonuclar EKSIK olabilir")
+        warn(f"{spin_label} STALLED ({elapsed}s, no progress for {stall_timeout}s) — "
+             f"stopped, results may be INCOMPLETE")
     elif killed[0]:
         warn(f"{spin_label} stopped ({elapsed}s) — {total_lines[0]:,} lines read")
     elif rc[0] not in ok_exit_codes:
@@ -5060,7 +5210,7 @@ def perform_request_login(request_file: str, cfg: dict, timeout: int = 60, log=N
 # ══════════════════════════════════════════════════════════════════════════════
 # v6.13: CORS / Subdomain Takeover / Cloud Bucket helper functions
 # ══════════════════════════════════════════════════════════════════════════════
-def _timed_get(url: str, cfg: dict, headers: dict, timeout: int = 12):
+def _timed_get(url: str, cfg: dict, headers: dict, timeout: int = 12, allow_redirects: bool = True):
     """One GET with a connect timeout that is actually honored.
 
     The browser-impersonation client stacks calls and stops respecting
@@ -5073,7 +5223,7 @@ def _timed_get(url: str, cfg: dict, headers: dict, timeout: int = 12):
     if client is None:
         return None
     connect = min(3, max(1, int(timeout or 12)))
-    kw = dict(timeout=(connect, int(timeout or 12)), allow_redirects=True,
+    kw = dict(timeout=(connect, int(timeout or 12)), allow_redirects=allow_redirects,
               headers=headers, verify=False)
     proxy = _resolve_proxy(cfg)
     if proxy:
@@ -5465,7 +5615,7 @@ class ReconPipeline:
                  blind_cb=None, config_path=None, session_dir=None,
                  max_time_min=0, scan_diff=True, xss_payloads=None,
                  ai_bridge_disabled=False, only_checks=None,
-                 service_port=None):
+                 service_port=None, scope_include=None, scope_exclude=None):
         self.target      = target.strip()
         try:
             self.service_port = int(service_port) if service_port else None
@@ -5560,6 +5710,7 @@ class ReconPipeline:
             (self.out / d).mkdir(parents=True, exist_ok=True)
 
         self.log = setup_logger(self.out / "pipeline.log")
+        self.scope = self._load_scope(scope_include, scope_exclude)
 
         # ── checkpoint/resume state ──────────────────────────────────────────
         # Created AFTER the directory tree exists so the very first save() has
@@ -5717,24 +5868,47 @@ class ReconPipeline:
         return min(max(1, v), cap)
 
     # ── Scope enforcement ─────────────────────────────────────────────────────
-    def _scope_hosts(self):
-        hosts = set()
-        for value in [self.target, self.login_url, *self.url_targets]:
-            h = _extract_domain_from_any(value)
-            if h:
-                hosts.add(h.lower().rstrip("."))
-        return hosts
+    def _load_scope(self, include, exclude) -> Scope:
+        """Roots are the target and any -u / login host. Rules come from
+        config scope.include / scope.exclude plus --scope / --exclude. They are
+        saved in the session so a resume or a Scan Center run, which carries no
+        scope flags, filters exactly like the first run."""
+        roots = [self.target, self.login_url, *self.url_targets]
+        scope_file = self.out / "scope.json"
+        inc = list(_cfg_get(self.cfg, "scope", "include", default=[]) or []) + list(include or [])
+        exc = list(_cfg_get(self.cfg, "scope", "exclude", default=[]) or []) + list(exclude or [])
+        if not (inc or exc) and scope_file.exists():
+            try:
+                saved = json.loads(scope_file.read_text(encoding="utf-8"))
+                inc, exc = saved.get("include") or [], saved.get("exclude") or []
+            except (OSError, ValueError):
+                pass
+        try:
+            scope = Scope(roots=roots, include=inc, exclude=exc)
+        except (OSError, ValueError, re.error) as e:
+            err(f"Scope rules could not be read: {e}")
+            sys.exit(2)
+        scope_file.write_text(json.dumps(scope.describe(), indent=2), encoding="utf-8")
+        if scope.restricted:
+            d = scope.describe()
+            info(f"Scope: roots {', '.join(d['roots']) or '-'} · "
+                 f"{len(d['include'])} include rule(s) · {len(d['exclude'])} exclude rule(s)")
+        return scope
 
     def _is_in_scope_url(self, url: str) -> bool:
-        try:
-            host = (urlparse(url).hostname or "").lower().rstrip(".")
-        except Exception:
-            return False
-        if not host:
-            return False
-        allowed = self._scope_hosts()
-        # scope dışı hostları sessizce filtrele — bug bounty kapsamında kritik
-        return any(host == base or host.endswith("." + base) for base in allowed)
+        # Out-of-scope hosts are dropped silently everywhere this is called.
+        return self.scope.url_in_scope(url)
+
+    def _scope_filter(self, lines: list, label: str) -> list:
+        kept, dropped = self.scope.filter_hosts(lines)
+        if dropped:
+            info(f"Scope: {len(dropped):,} {label} out of scope removed")
+            try:
+                with (self.out / "checkpoints" / "out_of_scope.txt").open("a", encoding="utf-8") as fh:
+                    fh.writelines(f"{label}\t{x}\n" for x in dropped)
+            except OSError:
+                pass
+        return kept
 
     def _auth_headers_for_url(self, url: str, base_headers: dict = None) -> dict:
         h = dict(base_headers or {})
@@ -5812,7 +5986,7 @@ class ReconPipeline:
             return
 
         if not self.login_user or not self.login_pass:
-            warn("Login URL verildi ama kullanici adi/sifre eksik — login atlaniyor")
+            warn("Login URL given but username/password missing — skipping login")
             self.summary["stageL"] = {"status": "skipped", "reason": "missing_credentials"}
             return
 
@@ -5921,7 +6095,9 @@ class ReconPipeline:
         if self.katana_available and not (self.katana_needs_sudo and not self._is_root()):
             kh = _help_text("katana")
             conc = self._tuned_threads(10, 20)
-            hdr_flags = " ".join([f'-H "{k}: {v}"' for k, v in auth_headers.items()])
+            kat_hdr = []
+            for k, v in auth_headers.items():
+                kat_hdr += ["-H", f"{k}: {v}"]
             flags = " ".join(filter(None, [
                 "-silent",
                 "-jc" if "-jc" in kh else "",
@@ -5930,7 +6106,7 @@ class ReconPipeline:
                 "-timeout 15" if "-timeout" in kh else "",
                 " ".join(_tor_cli_flag("katana", self.cfg)),
             ]))
-            run_cmd(f"katana -list {seed_file} {flags} {hdr_flags} -o {katana_urls}",
+            run_cmd(["katana", "-list", str(seed_file), *flags.split(), *kat_hdr, "-o", str(katana_urls)],
                     timeout=T["katana"], log=self.log, label="katana-auth", retries=1, retry_delay=8)
             found_files.append(katana_urls)
         else:
@@ -6190,21 +6366,21 @@ class ReconPipeline:
             # tutarlilik icin diger araclarla ayni sekilde eklenir.
             _sf_tor = " ".join(_tor_cli_flag("subfinder", self.cfg))
             run_cmd(f"subfinder -d {tgt} -all {_sf_tor} -o {f}".replace("  ", " "),
-                    timeout=T["subfinder"], log=self.log, label="subfinder", retries=2, retry_delay=5)
+                    timeout=T["subfinder"], log=self.log, label="subfinder", retries=2, retry_delay=5, skip_alone=True)
             out_files.append(f)
         else:
             sub("subfinder not found")
         if tool_exists("assetfinder"):
             f = d / "assetfinder.txt"
             run_cmd(f"assetfinder --subs-only {tgt}", out_file=f,
-                    timeout=T["assetfinder"], log=self.log, label="assetfinder", retries=2, retry_delay=5)
+                    timeout=T["assetfinder"], log=self.log, label="assetfinder", retries=2, retry_delay=5, skip_alone=True)
             out_files.append(f)
         else:
             sub("assetfinder not found")
         if tool_exists("findomain"):
             f = d / "findomain.txt"
             run_cmd(f"findomain -t {tgt} -q", out_file=f,
-                    timeout=T["findomain"], log=self.log, label="findomain", retries=2, retry_delay=5)
+                    timeout=T["findomain"], log=self.log, label="findomain", retries=2, retry_delay=5, skip_alone=True)
             out_files.append(f)
         else:
             sub("findomain not found")
@@ -6258,6 +6434,7 @@ class ReconPipeline:
             lines.insert(0, tgt)
             write_lines(raw_f, lines)
         final = [l.strip() for l in raw_f.read_text(errors="ignore").splitlines() if l.strip()]
+        final = self._scope_filter(final, "subdomain(s)")
         n = checkpoint(self._cp("stage2_subdomains"), final, "subdomains")
         info(f"Total unique subdomains: {n:,}")
         self.summary["stage2"] = {"status": "done", "count": n}
@@ -6585,7 +6762,7 @@ class ReconPipeline:
             except Exception:
                 pass
 
-        alive_urls = sorted(set(alive_urls))
+        alive_urls = self._scope_filter(sorted(set(alive_urls)), "alive host(s)")
         n = checkpoint(self._cp("stage3_alive"), alive_urls, "alive-hosts")
         info(f"Alive hosts: {n:,}")
         self.summary["stage3"] = {"status": "done", "count": n, "block_ratio": round(self.block_ratio, 4)}
@@ -6758,7 +6935,7 @@ class ReconPipeline:
                 gau_cmd = ["gau", "-subs", "-threads", "10", "-retries", "3",
                            "-b", "ttf,woff,svg,png,jpg,jpeg,gif,ico,css,eot,woff2,otf"]
             run_cmd(gau_cmd, out_file=f_gau, timeout=T["gau"], log=self.log, label="gau",
-                    retries=2, retry_delay=15, stdin_file=gau_in)
+                    retries=2, retry_delay=15, stdin_file=gau_in, skip_alone=True)
             url_files.append(f_gau)
         else:
             sub("gau not found")
@@ -6781,16 +6958,21 @@ class ReconPipeline:
                     "-timeout 15" if "-timeout" in kh else "",
                     " ".join(_tor_cli_flag("katana", self.cfg)),
                 ]))
-                kat_hdr_flags = ""
+                # argv lists: a cookie or header value with a quote in it used
+                # to break shlex.split() on the string command.
+                kat_hdr = []
                 if self.has_auth():
-                    auth_h = self._auth_headers({})
-                    kat_hdr_flags = " ".join([f'-H "{k}: {v}"' for k, v in auth_h.items()])
+                    for k, v in self._auth_headers({}).items():
+                        kat_hdr += ["-H", f"{k}: {v}"]
                     sub("Using authenticated session for katana (URL discovery)")
-                run_cmd(f"katana -list {kin} -d 5 {flags} {kat_hdr_flags} -o {f_kat}",
-                        timeout=T["katana"], log=self.log, label="katana", retries=2, retry_delay=8)
-                if not f_kat.exists() or f_kat.stat().st_size == 0:
-                    run_cmd(f"katana -list {kin} -d 3 -silent {kat_hdr_flags} -o {f_kat}",
-                            timeout=T["katana"], log=self.log, label="katana-min", retries=0)
+                presses = _INT.presses
+                run_cmd(["katana", "-list", str(kin), "-d", "5", *flags.split(), *kat_hdr, "-o", str(f_kat)],
+                        timeout=T["katana"], log=self.log, label="katana", retries=2, retry_delay=8, skip_alone=True)
+                # The lighter retry is for a crawl that found nothing, not for
+                # one the user stopped with Ctrl+C.
+                if _INT.presses == presses and (not f_kat.exists() or f_kat.stat().st_size == 0):
+                    run_cmd(["katana", "-list", str(kin), "-d", "3", "-silent", *kat_hdr, "-o", str(f_kat)],
+                            timeout=T["katana"], log=self.log, label="katana-min", retries=0, skip_alone=True)
                 url_files.append(f_kat)
         else:
             sub("katana not found")
@@ -6900,7 +7082,7 @@ class ReconPipeline:
             "xss_targets_query_dedup_enabled": dedup_query,
         }
         if test_path_only and path_only_added:
-            sub(f"Path-only (query'siz) {path_only_added:,} benzersiz route sekli de dalfox hedeflerine eklendi")
+            sub(f"{path_only_added:,} unique path-only (no query) route shapes also added to the dalfox targets")
         if dedup_query and query_dedup_skipped:
             sub(f"Skipped {query_dedup_skipped:,} URL(s) from dalfox targets that share an already-covered "
                 f"query parameter shape (one example per unique parameter combination is enough)")
@@ -7409,7 +7591,7 @@ class ReconPipeline:
             # {0, 1} (and not already explained by stall/Ctrl+C/a structured
             # error record above) is now treated as a genuine failure.
             res["tool_failed"] = True
-            res["tool_error"] = f"dalfox exited with code {rc} — sonuclar eksik/gecersiz olabilir"
+            res["tool_error"] = f"dalfox exited with code {rc} — results may be incomplete or invalid"
 
         res["findings"] = len(findings)
         res["count"] = len(findings)
@@ -8487,12 +8669,12 @@ class ReconPipeline:
                 f"nuclei exited with code {rc}{detail} — results may be incomplete (log: {dbg})")
         elif stalled:
             res["tool_failed"] = True
-            res["tool_error"] = ("Nuclei 300s boyunca hicbir ilerleme kaydetmedi ve otomatik "
-                                  "durduruldu — arac askida kalmis olabilir (network engeli, "
-                                  "kendi guncelleme kontrolu vb.)")
+            res["tool_error"] = ("Nuclei made no progress for 300s and was stopped "
+                                  "automatically — it may have hung (network block, "
+                                  "its own update check, etc.)")
         elif killed:
-            res["tool_error"] = ("Tarama kullanici tarafindan erken durduruldu (Ctrl+C) — "
-                                  "bulgular EKSIK olabilir, tum hedefler taranmamis olabilir")
+            res["tool_error"] = ("Scan stopped early by the user (Ctrl+C) — "
+                                  "findings may be INCOMPLETE, not every target was scanned")
 
         findings = []
         sev_counts = {}
@@ -9316,7 +9498,7 @@ class ReconPipeline:
                             })
                 sub(f"trufflehog: {saved[0]} JS files scanned")
             else:
-                sub("trufflehog: JS indirilemedi")
+                sub("trufflehog: no JS file could be downloaded")
         else:
             sub("trufflehog not found — skipping")
 
@@ -9349,9 +9531,9 @@ class ReconPipeline:
                     break
                 if budget_sec > 0 and now - start_t > budget_sec:
                     if not budget_hit[0]:
-                        warn(f"JS analiz zaman butcesi ({budget_sec}s) asildi — kalan "
-                             f"{len(js_urls_scan) - completed[0]:,} dosya atlaniyor "
-                             f"(config: js_secrets_budget_sec ile arttirilabilir)")
+                        warn(f"JS analysis time budget ({budget_sec}s) exceeded — skipping the remaining "
+                             f"{len(js_urls_scan) - completed[0]:,} file(s) "
+                             f"(raise js_secrets_budget_sec in config to scan more)")
                     budget_hit[0] = True
                     break
                 _pulse_job("js", start_t, completed[0], len(js_urls_scan),
@@ -9617,7 +9799,7 @@ class ReconPipeline:
             alive_urls = [l.strip() for l in alive_file.read_text(errors="ignore").splitlines() if l.strip()]
         cors_probed = 0
         if alive_urls:
-            info(f"CORS testi: {len(alive_urls):,} alive host")
+            info(f"CORS check: {len(alive_urls):,} alive host(s)")
             jitter = float(_cfg_get(self.cfg, "settings", "jitter_max", default=0.6) or 0)
             cors_t0 = time.time()
             for i, u in enumerate(alive_urls, 1):
@@ -10242,503 +10424,322 @@ class ReconPipeline:
                f"(checked {checked:,} URL(s))")
 
     # ── HTML Report ───────────────────────────────────────────────────────────
-    def _read_text_safe(self, p: Path, limit_bytes: int = 50_000_000) -> str:
+    # ── Stage 16 — Security posture (headers / cookies / TLS / e-mail DNS) ────
+    def _alive_list(self) -> list:
+        f = self._cp("stage3_alive")
+        if f.exists() and f.stat().st_size > 0:
+            return [l.strip() for l in f.read_text(errors="ignore").splitlines() if l.strip()]
+        return list(self.url_targets) or [self._host_url(self.target)]
+
+    def _target_is_ip(self) -> bool:
         try:
-            if not p or not p.exists():
-                return ""
-            if p.stat().st_size > limit_bytes:
-                return f"[TRUNCATED: file too large ({p.stat().st_size} bytes)]\n"
-            return p.read_text(encoding="utf-8", errors="replace")
-        except Exception as e:
-            return f"[ERROR reading {p}: {e}]\n"
+            ipaddress.ip_address(self.target.strip("[]"))
+            return True
+        except ValueError:
+            return False
 
-    def _risk_level_from_severity(self, sev_counts: dict) -> tuple:
-        """Nuclei severity sayimlarindan tek kelimelik, Ingilizce RISK etiketi
-        (ve rengi) uretir. v6.17: onceki 'bulgu yok' turkce metni yerine her
-        yerde tutarli 'RISK: NONE/LOW/MEDIUM/HIGH/CRITICAL' kullanilir."""
-        sev_counts = sev_counts or {}
-        if int(sev_counts.get("critical", 0)) > 0:
-            return "CRITICAL", "#dc2626"
-        if int(sev_counts.get("high", 0)) > 0:
-            return "HIGH", "#f97316"
-        if int(sev_counts.get("medium", 0)) > 0:
-            return "MEDIUM", "#eab308"
-        if int(sev_counts.get("low", 0)) > 0 or int(sev_counts.get("info", 0)) > 0:
-            return "LOW", "#3b82f6"
-        return "NONE", "#22c55e"
+    def stage16_posture(self):
+        import reconx_posture
+        stage(16, "Security Posture (headers, cookies, TLS, SPF/DMARC)")
+        d = self.out / "16_posture"
+        d.mkdir(parents=True, exist_ok=True)
+        urls = [u for u in self._alive_list() if self._is_in_scope_url(u if "://" in u else f"https://{u}")]
+        max_hosts = int(_cfg_get(self.cfg, "posture", "max_hosts", default=60) or 0)
+        info(f"Posture: {min(len(urls), max_hosts) if max_hosts else len(urls):,} origin(s), "
+             f"TLS handshakes and SPF/DMARC for {self.target}")
 
-    def _severity_svg_chart(self, sev_counts: dict) -> str:
-        """v6.13: harici JS/CDN kullanmadan, saf inline SVG bar chart uretir
-        (CSP script-src 'none' ile uyumlu)."""
-        order = ["critical", "high", "medium", "low", "info", "unknown"]
-        colors = {
-            "critical": "#dc2626", "high": "#f97316", "medium": "#eab308",
-            "low": "#3b82f6", "info": "#6b7280", "unknown": "#4b5563",
-        }
-        items = [(k, int(sev_counts.get(k, 0))) for k in order if sev_counts.get(k)]
-        if not items:
-            return ""
-        max_v = max(v for _, v in items) or 1
-        bar_h = 26
-        gap = 10
-        chart_w = 420
-        label_w = 90
-        total_h = len(items) * (bar_h + gap) + gap
-        bars = []
-        for i, (name, val) in enumerate(items):
-            y = gap + i * (bar_h + gap)
-            w = int((chart_w - label_w - 50) * (val / max_v))
-            color = colors.get(name, "#6b7280")
-            bars.append(
-                f'<text x="0" y="{y + bar_h*0.68:.0f}" fill="#94a3b8" '
-                f'font-size="12" font-family="ui-sans-serif">{html.escape(name)}</text>'
-                f'<rect x="{label_w}" y="{y}" width="{max(w,2)}" height="{bar_h}" '
-                f'rx="4" fill="{color}" />'
-                f'<text x="{label_w + max(w,2) + 8}" y="{y + bar_h*0.68:.0f}" '
-                f'fill="#e2e8f0" font-size="12" font-family="ui-sans-serif">{val}</text>'
-            )
-        svg = (
-            f'<svg viewBox="0 0 {chart_w} {total_h}" width="100%" '
-            f'style="max-width:480px" xmlns="http://www.w3.org/2000/svg">'
-            + "".join(bars) + "</svg>"
-        )
-        return svg
+        def http_get(url, allow_redirects):
+            host = _extract_domain_from_any(url) or ""
+            return _timed_get(url, self.cfg, pick_header_strategy(host, self.cfg),
+                              timeout=12, allow_redirects=allow_redirects)
 
-    def _findings_table_html(self, findings: list, kind: str) -> str:
-        """Ham JSON dokumu yerine okunabilir, siddete-gore-siralanmis tablo uretir."""
-        if not findings:
-            return ""
-        sev_order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4, "unknown": 5}
-        rows = sorted(findings, key=lambda f: sev_order.get((f.get("severity") or "info").lower(), 5))
-        sev_colors = {
-            "critical": "#dc2626", "high": "#f97316", "medium": "#eab308",
-            "low": "#3b82f6", "info": "#6b7280",
-        }
+        t0 = time.time()
+        is_ip = _is_private_or_local_host(self.target) or self._target_is_ip()
+        res = reconx_posture.run(
+            urls, "" if is_ip else self.target, http_get, max_hosts=max_hosts,
+            workers=int(_cfg_get(self.cfg, "posture", "workers", default=8) or 8),
+            legacy_tls=bool(_cfg_get(self.cfg, "posture", "legacy_tls", default=True)),
+            email=bool(_cfg_get(self.cfg, "posture", "email", default=True)) and not is_ip,
+            progress=lambda i, n, item: _pulse_job("posture", t0, i, n, unit="checks", item=item),
+            should_stop=_INT.stage_skip)
+        (d / "posture.json").write_text(json.dumps(res, indent=2, ensure_ascii=False), encoding="utf-8")
+        by_sev = {}
+        for g in res["issues"]:
+            by_sev[g["severity"]] = by_sev.get(g["severity"], 0) + 1
+        self.summary["stage16"] = {"status": "done", "origins": res["checked"]["origins"],
+                                   "tls_hosts": res["checked"]["tls_hosts"],
+                                   "issues": len(res["issues"]), **{f"sev_{k}": v for k, v in by_sev.items()}}
+        failed = [h["url"] for h in res["headers"] if h.get("error")]
+        self.summary["stage16"]["unreachable"] = len(failed)
+        for g in res["issues"][:8]:
+            sub(f"[{g['severity'].upper()}] {g['title']} · {len(g['targets'])} target(s)")
+        if failed:
+            warn(f"Posture: {len(failed)} origin(s) did not answer: {', '.join(failed[:4])}"
+                 + (" …" if len(failed) > 4 else ""))
+        if failed and len(failed) == len(res["headers"]):
+            self.summary["stage16"]["status"] = "partial"
+            warn("Posture: no origin answered — header and cookie checks have no result")
+        else:
+            ok(f"Posture: {len(res['issues'])} issue type(s) across {res['checked']['origins']} origin(s)")
 
-        def esc(s): return html.escape(str(s) or "")
+    # ── Stage 17 — Threat intelligence (passive, third-party sources) ─────────
+    def _estate_ips(self) -> dict:
+        """{ip: [hostnames]} from httpx's resolution of the live hosts."""
+        ips = {}
+        hf = self.out / "03_alive" / "httpx_full.json"
+        if hf.exists():
+            for ln in hf.read_text(errors="ignore").splitlines():
+                try:
+                    rec = json.loads(ln)
+                except ValueError:
+                    continue
+                host = (rec.get("host") or rec.get("input") or "").lower()
+                if host and not self._is_in_scope_url(f"https://{host}"):
+                    continue
+                for ip in rec.get("a") or ([rec["host_ip"]] if rec.get("host_ip") else []):
+                    ips.setdefault(ip, set()).add(host)
+        if not ips:
+            ip = self._resolve_ip(self.target)
+            if ip:
+                ips[ip] = {self.target}
+        return {ip: sorted(h for h in hosts if h) for ip, hosts in ips.items()}
 
-        trs = []
-        for r in rows[:500]:
-            sev = (r.get("severity") or "info").lower()
-            color = sev_colors.get(sev, "#6b7280")
-            if kind == "nuclei":
-                trs.append(
-                    f'<tr><td><span style="background:{color};color:#0b0f14;'
-                    f'padding:2px 8px;border-radius:6px;font-weight:600;'
-                    f'font-size:11px;text-transform:uppercase">{esc(sev)}</span></td>'
-                    f'<td>{esc(r.get("name",""))}</td>'
-                    f'<td><code>{esc(r.get("template",""))}</code></td>'
-                    f'<td style="word-break:break-all">{esc(r.get("matched_at",""))}</td></tr>'
-                )
-            else:  # dalfox
-                trs.append(
-                    f'<tr><td><span style="background:{color};color:#0b0f14;'
-                    f'padding:2px 8px;border-radius:6px;font-weight:600;'
-                    f'font-size:11px;text-transform:uppercase">{esc(sev)}</span></td>'
-                    f'<td>{esc(r.get("type",""))}</td>'
-                    f'<td style="word-break:break-all">{esc(r.get("url",""))}</td>'
-                    f'<td style="word-break:break-all"><code>{esc(r.get("payload",""))}</code></td></tr>'
-                )
-        headers = (
-            '<tr><th>Severity</th><th>Name</th><th>Template</th><th>Matched At</th></tr>'
-            if kind == "nuclei" else
-            '<tr><th>Severity</th><th>Type</th><th>URL</th><th>Payload</th></tr>'
-        )
-        more = f'<div class="muted" style="margin-top:6px">+ {len(rows)-500} more (see raw file)</div>' if len(rows) > 500 else ""
-        return (
-            '<table class="findings-table"><thead>' + headers + '</thead><tbody>'
-            + "".join(trs) + '</tbody></table>' + more
-        )
-
-    def _extra_checks_table_html(self) -> str:
-        er = self.extra_results or {}
-        if not er:
-            return ""
-
-        def esc(s): return html.escape(str(s) or "")
-
-        parts = []
-        cors_vuln = [r for r in er.get("cors", []) if r.get("vulnerable")]
-        if cors_vuln:
-            rows = "".join(
-                f'<tr><td style="word-break:break-all">{esc(r.get("url",""))}</td>'
-                f'<td>{esc(r.get("detail",""))}</td></tr>' for r in cors_vuln)
-            parts.append(
-                '<h3 style="color:#f97316;font-size:13px;margin:14px 0 6px">CORS Misconfiguration</h3>'
-                '<table class="findings-table"><thead><tr><th>URL</th><th>Detail</th></tr></thead>'
-                f'<tbody>{rows}</tbody></table>'
-            )
-        tko_vuln = [r for r in er.get("takeover", []) if r.get("vulnerable")]
-        if tko_vuln:
-            rows = "".join(
-                f'<tr><td style="word-break:break-all">{esc(r.get("host",""))}</td>'
-                f'<td>{esc(r.get("service",""))}</td>'
-                f'<td>{esc(r.get("detail",""))}</td></tr>' for r in tko_vuln)
-            parts.append(
-                '<h3 style="color:#dc2626;font-size:13px;margin:14px 0 6px">Subdomain Takeover</h3>'
-                '<table class="findings-table"><thead><tr><th>Host</th><th>Service</th><th>Detail</th></tr></thead>'
-                f'<tbody>{rows}</tbody></table>'
-            )
-        bucket_vuln = [r for r in er.get("buckets", []) if r.get("public_listing")]
-        if bucket_vuln:
-            rows = "".join(
-                f'<tr><td style="word-break:break-all">{esc(r.get("url",""))}</td>'
-                f'<td>{esc(r.get("provider",""))}</td>'
-                f'<td>{esc(r.get("detail",""))}</td></tr>' for r in bucket_vuln)
-            parts.append(
-                '<h3 style="color:#dc2626;font-size:13px;margin:14px 0 6px">Cloud Bucket Exposure</h3>'
-                '<table class="findings-table"><thead><tr><th>URL</th><th>Provider</th><th>Detail</th></tr></thead>'
-                f'<tbody>{rows}</tbody></table>'
-            )
-        if not parts:
-            return ""
-        return "".join(parts)
-
-    def build_full_report(self) -> Path:
-        rp = self.out / "reconx_full_report.html"
-
-        stage4   = self._cp("stage4_urls")
-        urls_txt = self._read_text_safe(stage4)
-        auth_urls_txt = self._read_text_safe(self._cp("stage8_authenticated_urls"))
-
-        def esc(s): return html.escape(str(s) or "")
-
-        def _safe_json(obj, indent=2):
+    def stage17_cti(self):
+        import reconx_cti
+        stage(17, "Threat Intelligence (Shodan InternetDB, OTX, urlscan, VirusTotal, URLhaus, RDAP)")
+        if not bool(_cfg_get(self.cfg, "cti", "enabled", default=True)):
+            sub("cti.enabled is false in config.yaml — skipped")
+            self.summary["stage17"] = {"status": "skipped", "reason": "disabled in config"}
+            return
+        d = self.out / "17_cti"
+        d.mkdir(parents=True, exist_ok=True)
+        ip_hosts = self._estate_ips()
+        observed = {}
+        nf = self.out / "14_network" / "network_results.json"
+        if nf.exists():
             try:
-                return json.dumps(obj, indent=indent, ensure_ascii=False, default=str)
-            except Exception as e:
-                return f"[JSON error: {e}]"
+                for h in (json.loads(nf.read_text(errors="ignore")) or {}).get("hosts") or []:
+                    observed[h.get("host", "")] = [p.get("port") for p in h.get("ports") or []]
+            except ValueError:
+                pass
+        keys = {k: get_api_key(self.cfg, k) for k in ("virustotal", "otx", "urlscan", "abusech")}
+        is_ip = self._target_is_ip()
+        public = [ip for ip in ip_hosts if reconx_cti._public_ip(ip)]
+        if not public and (is_ip or _is_private_or_local_host(self.target)):
+            sub("No public IP or registrable domain to look up — skipped")
+            self.summary["stage17"] = {"status": "skipped", "reason": "nothing public to look up"}
+            return
+        info(f"CTI: {len(public):,} public IP(s) · keys: "
+             + (", ".join(k for k, v in keys.items() if v) or "none (free sources only)"))
+        t0 = time.time()
+        res = reconx_cti.run(
+            "" if is_ip or _is_private_or_local_host(self.target) else self.target, ip_hosts,
+            keys=keys, observed_ports=observed,
+            max_ips=int(_cfg_get(self.cfg, "cti", "max_ips", default=40) or 0),
+            progress=lambda i, n, item: _pulse_job("cti", t0, i, n, unit="IPs", item=item),
+            should_stop=_INT.stage_skip)
+        (d / "cti.json").write_text(json.dumps(res, indent=2, ensure_ascii=False), encoding="utf-8")
+        for name, state in res["sources"].items():
+            (sub if state == "ok" else warn if state.startswith("error") else sub)(f"{name}: {state}")
+        self.summary["stage17"] = {"status": "done", "ips": res["checked"]["ips"],
+                                   "issues": len(res["issues"]),
+                                   "sources_ok": sum(1 for v in res["sources"].values() if v == "ok")}
+        for g in res["issues"][:8]:
+            sub(f"[{g['severity'].upper()}] {g['title']} · {', '.join(g['targets'][:3])}")
+        ok(f"CTI: {len(res['issues'])} signal(s) from {self.summary['stage17']['sources_ok']} source(s)")
 
-        _s3_count    = esc(str((self.summary.get("stage3") or {}).get("count", "?")))
-        _s4_count    = esc(str((self.summary.get("stage4") or {}).get("count", "?")))
-        _s8_count    = esc(str((self.summary.get("stage8") or {}).get("count", "?")))
-        _auth_status = esc(self.auth_status)
+    # ── Stage 18 — OWASP ZAP active scan (authenticated when credentials exist) ─
+    _STATIC_EXT = re.compile(r"\.(?:js|css|png|jpe?g|gif|svg|ico|webp|woff2?|ttf|eot|mp4|mp3|pdf|zip|map)(?:$|\?)", re.I)
 
-        # Nuclei durumu
-        _nuc = self.nuclei_results or {}
-        _st7 = self.summary.get("stage7") or {}
-        _nuc_status = _st7.get("status", "not-run")
-        _nuc_count  = int(_nuc.get("findings") or 0)
-        _nuc_sev    = _nuc.get("severity_counts") or {}
-        _nuc_failed = bool(_st7.get("tool_failed"))
-        _nuc_error  = esc(_st7.get("tool_error", ""))
-        _nuc_interrupted = bool(_st7.get("interrupted"))
-        _nuc_ran = _nuc_status not in ("not-run", "skipped")
-        _nuc_risk_level, _nuc_risk_color = self._risk_level_from_severity(_nuc_sev)
-        if _nuc_failed:
-            _security_label = "⚠ TOOL ERROR"
-        elif self.nuclei_asked and not self.nuclei_chosen:
-            _security_label = "Skipped"
-        elif _nuc_status == "skipped" or _nuc_status == "not-run":
-            _security_label = "Not run"
-        elif _nuc_interrupted:
-            _security_label = "⚠ Interrupted"
-        else:
-            _security_label = f"{_nuc_count} finding(s)"
-        _s7_sev_txt = esc(", ".join(f"{k}: {v}" for k, v in dict(_nuc_sev).items() if v) or "none")
-        _nuc_chart = self._severity_svg_chart(_nuc_sev)
-        _nuc_meta_html = ""
-        if _nuc_ran:
-            _parts = [
-                f"RISK: <strong style='color:{_nuc_risk_color}'>{_nuc_risk_level}</strong>",
-                f"duration: {_nuc.get('duration_sec', _st7.get('duration_sec', 0))}s",
-                f"targets: {_st7.get('targets_count', 0):,}",
-                f"severity filter: {esc(_st7.get('severity_filter','none'))}",
-            ]
-            if _st7.get("tech_fastpass_tags"):
-                _parts.append(f"fastpass tags: {esc(_st7['tech_fastpass_tags'])}")
-            if _nuc.get("template_path"):
-                _parts.append(f"templates: {esc(str(_nuc.get('template_path')))}")
-            _nuc_meta_html = (f'<div style="font-size:12px;color:#94a3b8;margin:8px 0 14px;'
-                              f'display:flex;flex-wrap:wrap;gap:14px">'
-                              + "".join(f"<span>{p}</span>" for p in _parts) + "</div>")
-
-        # Nuclei bulgu listesi -> tablo (json'dan parse)
-        _nuc_findings_list = []
-        if _nuc.get("file_json") and Path(_nuc["file_json"]).exists():
-            for line in Path(_nuc["file_json"]).read_text(errors="replace").splitlines():
-                line = line.strip()
-                if not line:
-                    continue
+    def _zap_credentials(self) -> dict:
+        """CLI flags first, then the RECONX_ZAP_* variables the Scan Center
+        sets, then (interactive runs only) a prompt. Nothing here is written
+        to disk."""
+        import reconx_zap
+        cred = {"login_url": self.login_url or os.environ.get("RECONX_ZAP_LOGIN_URL", "").strip(),
+                "user": self.login_user or os.environ.get(reconx_zap.ENV_USER, ""),
+                "password": self.login_pass or os.environ.get(reconx_zap.ENV_PASS, ""),
+                "cookie": (self.auth_cookie_header or self.raw_cookie
+                           or os.environ.get(reconx_zap.ENV_COOKIE, "")).strip()}
+        if not (cred["user"] or cred["cookie"]) and sys.stdin.isatty() and not self.auto_mode:
+            if ask_yes_no("Test credentials for this target? ZAP logs in with them before the "
+                          "active scan, so pages behind the login are tested too.", default="n"):
+                import getpass
                 try:
-                    rec = json.loads(line)
-                except Exception:
-                    continue
-                _nuc_findings_list.append({
-                    "template": rec.get("template-id", ""),
-                    "name": (rec.get("info", {}) or {}).get("name", ""),
-                    "severity": (rec.get("info", {}) or {}).get("severity", "info"),
-                    "matched_at": rec.get("matched-at") or rec.get("host") or "",
-                })
-        _nuc_table = self._findings_table_html(_nuc_findings_list, "nuclei")
+                    cred["user"] = input(f"  {C.BOLD}Username / e-mail:{C.RESET} ").strip()
+                    cred["password"] = getpass.getpass(f"  {C.BOLD}Password:{C.RESET} ")
+                    cred["login_url"] = input(f"  {C.BOLD}Login page URL{C.RESET} "
+                                              f"{C.DIM}(Enter = find it automatically){C.RESET}: ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    cred.update(user="", password="")
+        if cred["user"] and not cred["password"]:
+            warn("ZAP: username given without a password — scanning unauthenticated")
+            cred["user"] = ""
+        return cred
 
-        # XSS (Dalfox) durumu
-        _xss = self.xss_results or {}
-        _st6 = self.summary.get("stage6") or {}
-        _xss_count = int(_xss.get("count") or _xss.get("findings") or 0)
-        _xss_failed = bool(_st6.get("tool_failed"))
-        _xss_error  = esc(_st6.get("tool_error", ""))
-        _xss_interrupted = bool(_st6.get("interrupted"))
-        _xss_ran = _st6.get("status") not in (None, "skipped")
-        _xss_risk_level, _xss_risk_color = ("HIGH", "#f97316") if _xss_count else ("NONE", "#22c55e")
-        _xss_meta_html = ""
-        if _xss_ran:
-            _parts = [
-                f"RISK: <strong style='color:{_xss_risk_color}'>{_xss_risk_level}</strong>",
-                f"duration: {_st6.get('duration_sec', 0)}s",
-                f"targets: {_st6.get('targets_count', 0):,}",
-            ]
-            _xss_meta_html = (f'<div style="font-size:12px;color:#94a3b8;margin:8px 0 14px;'
-                              f'display:flex;flex-wrap:wrap;gap:14px">'
-                              + "".join(f"<span>{p}</span>" for p in _parts) + "</div>")
-        _xss_findings_list = []
-        if _xss.get("file_json") and Path(_xss["file_json"]).exists():
-            for line in Path(_xss["file_json"]).read_text(errors="replace").splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except Exception:
-                    continue
-                if not isinstance(rec, dict):
-                    continue
-                data = rec.get("data") or rec
-                if isinstance(data, dict):
-                    url = data.get("url") or rec.get("url") or ""
-                    payload = data.get("payload") or data.get("param") or ""
-                    typ = data.get("type") or rec.get("type") or ""
+    def stage18_zap(self):
+        import reconx_zap
+        stage(18, "OWASP ZAP Active Scan (spider, passive + active rules, authenticated if possible)")
+        zap = reconx_zap.find_zap(str(_cfg_get(self.cfg, "zap", "path", default="") or ""))
+        if not zap:
+            warn("OWASP ZAP is not installed — install it with: sudo apt install zaproxy "
+                 "(or set zap.path in config.yaml)")
+            self.summary["stage18"] = {"status": "skipped", "reason": "zap not installed"}
+            return
+        d = self.out / "18_zap"
+        d.mkdir(parents=True, exist_ok=True)
+        zcfg = lambda k, dflt: _cfg_get(self.cfg, "zap", k, default=dflt)
+
+        alive = [u if "://" in u else f"https://{u}" for u in self._alive_list()]
+        origins = []
+        for u in alive:
+            p = urlparse(u)
+            o = f"{p.scheme}://{p.netloc}"
+            if p.netloc and o not in origins and self._is_in_scope_url(o + "/"):
+                origins.append(o)
+        if not origins:
+            warn("ZAP: no in-scope live origin to scan")
+            self.summary["stage18"] = {"status": "skipped", "reason": "no in-scope origin"}
+            return
+        own = self._host_url(self.target).rstrip("/")
+        start = [own] + [o for o in origins if o != own] if own in origins else origins
+        start = [o + "/" for o in start]
+
+        urls_f = self._cp("stage4_urls")
+        corpus = []
+        if urls_f.exists():
+            corpus = [l.strip() for l in urls_f.read_text(errors="ignore").splitlines() if l.strip()]
+        cap = int(zcfg("max_seed_urls", 300) or 0)
+        seeds = [u for u in corpus if u.startswith("http") and not self._STATIC_EXT.search(u)
+                 and self._is_in_scope_url(u)]
+        seeds = list(dict.fromkeys(start + (seeds[:cap] if cap else seeds)))
+
+        # ── credentials and the login page ────────────────────────────────────
+        cred = self._zap_credentials()
+        auth = {"mode": "none", "login_url": "", "detected": False, "ok": None, "checks": {}}
+        if cred["user"]:
+            login = cred["login_url"]
+            if login and not self._is_in_scope_url(login):
+                warn(f"ZAP: login URL {login} is out of scope — ignored")
+                login = ""
+            if not login:
+                cands = list(corpus)
+                for name in ("login.txt", "forms.txt"):
+                    f = self.out / "05_categorized" / name
+                    if f.exists():
+                        cands = f.read_text(errors="ignore").splitlines() + cands
+                cands = [u for u in cands if self._is_in_scope_url(u)]
+
+                def http_get(url):
+                    return _timed_get(url, self.cfg, pick_header_strategy(_extract_domain_from_any(url) or "",
+                                                                          self.cfg), timeout=12)
+                info("ZAP: looking for the login form (crawled URLs, then common login paths)")
+                login, probed = reconx_zap.find_login_page(cands, origins[:3], http_get)
+                if login and self._is_in_scope_url(login):
+                    ok(f"ZAP: login form found at {login} ({probed} page(s) checked)")
+                    auth["detected"] = True
                 else:
-                    url, payload, typ = "", "", ""
-                _xss_findings_list.append({
-                    "url": url, "payload": payload, "type": typ,
-                    "severity": rec.get("severity") or rec.get("confidence") or "info",
-                })
-        _xss_table = self._findings_table_html(_xss_findings_list, "dalfox")
+                    warn(f"ZAP: no login form found in {probed} page(s) — pass --login-url "
+                         f"or the Login page field. Scanning unauthenticated.")
+                    login = ""
+            if login:
+                auth.update(mode="browser", login_url=login)
+        if cred["cookie"] and auth["mode"] == "none":
+            auth["mode"] = "cookie"
 
-        # JS secrets
-        _js = self.js_results or {}
-        _js_endpoints = int(_js.get("endpoints") or 0)
-        _js_secrets = int(_js.get("secrets") or 0)
-        _js_txt = ""
-        if self.out and (self.out / "10_js_secrets" / "secrets.txt").exists():
-            _js_txt = self._read_text_safe(self.out / "10_js_secrets" / "secrets.txt")
+        inc, exc, untranslated = self.scope.zap_regexes()
+        for raw in untranslated:
+            sub(f"Scope rule {raw} has no ZAP regex form; the seed list is filtered by ReconX instead")
+        seed_file = d / "seed_urls.txt"
+        seed_file.write_text("\n".join(seeds) + "\n", encoding="utf-8")
+        spider_min = int(zcfg("spider_minutes", 5) or 5)
+        max_min = int(zcfg("max_minutes", 60) or 60)
+        plan = reconx_zap.build_plan(
+            start, inc, exc, d, seed_file=str(seed_file), login_url=auth["login_url"],
+            use_cookie=bool(cred["cookie"]), cookie_url_rx=inc[0] if inc else "",
+            spider_minutes=spider_min, ajax=bool(zcfg("ajax_spider", False)), max_minutes=max_min,
+            strength=str(zcfg("strength", "medium") or "medium").lower(),
+            threads=int(zcfg("threads_per_host", 4) or 4), delay_ms=int(zcfg("delay_ms", 0) or 0))
+        plan_f = d / "plan.yaml"
+        plan_f.write_text(json.dumps(plan, indent=2), encoding="utf-8")
 
-        # Tech priority ciktilari
-        _tech_txt = ""
-        if self.out and (self.out / "11_tech" / "tech.csv").exists():
-            _tech_txt = self._read_text_safe(self.out / "11_tech" / "tech.csv")
+        info(f"ZAP: {len(start)} origin(s), {len(seeds):,} seed URL(s), active scan up to {max_min} min · "
+             + {"browser": f"signing in via {auth['login_url']} with the supplied credentials",
+                "cookie": "session cookie supplied", "none": "unauthenticated"}[auth["mode"]])
+        sub(f"ZAP {zap} · plan {plan_f}")
 
-        # v6.13: Ekstra kontroller (CORS/Takeover/Bucket)
-        _extra = self.summary.get("stage12") or {}
-        _extra_table = self._extra_checks_table_html()
-        _extra_total_vuln = (int(_extra.get("cors_vulnerable", 0)) +
-                              int(_extra.get("takeover_vulnerable", 0)) +
-                              int(_extra.get("bucket_public", 0)))
+        for f in ("zap_report.json", "zap_auth.json"):
+            (d / f).unlink(missing_ok=True)
+        home = tempfile.mkdtemp(prefix="reconx-zap-")
+        env_keys = {reconx_zap.ENV_USER: cred["user"], reconx_zap.ENV_PASS: cred["password"],
+                    reconx_zap.ENV_COOKIE: cred["cookie"]}
+        saved = {k: os.environ.get(k) for k in env_keys}
+        status = {"text": "starting"}
+        log_f = (d / "zap_console.log").open("w", encoding="utf-8")
 
-        # v6.13: Yonetici ozeti icin genel risk skoru
-        _crit = int(_nuc_sev.get("critical", 0))
-        _high = int(_nuc_sev.get("high", 0))
-        _med  = int(_nuc_sev.get("medium", 0))
-        _tech_high = int((self.summary.get("stage11") or {}).get("high", 0))
-        _overall_score = (_crit*10 + _high*6 + _med*3 + _xss_count*5 +
-                           _extra_total_vuln*7 + _tech_high*2)
-        if _overall_score >= 40:
-            _risk_level, _risk_color = "CRITICAL", "#dc2626"
-        elif _overall_score >= 20:
-            _risk_level, _risk_color = "HIGH", "#f97316"
-        elif _overall_score >= 8:
-            _risk_level, _risk_color = "MEDIUM", "#eab308"
-        elif _overall_score > 0:
-            _risk_level, _risk_color = "LOW", "#3b82f6"
-        else:
-            _risk_level, _risk_color = "NONE", "#22c55e"
+        def line_cb(line):
+            s = line.strip()
+            if not s:
+                return
+            log_f.write(s + "\n")
+            m = re.match(r"Job (\S+) (started|finished|found|generated|requesting)", s)
+            if m:
+                status["text"] = m.group(1)
+                if m.group(2) in ("finished", "found", "generated"):
+                    sub(s)
+            elif re.search(r"\b(ERROR|WARN)\b|Automation plan (succeeded|failed)", s):
+                (warn if "ERROR" in s or "failed" in s else sub)(f"ZAP: {s[:200]}")
 
-        meta = {
-            "target":               self.target,
-            "timestamp":            self.ts,
-            "adaptive_multiplier":  self.adapt_mult,
-            "block_ratio_httpx":    self.block_ratio,
-            "waf_fingerprint":      self.waf_fingerprint,
-            "adaptive_events":      self.adaptive_events,
-            "auth_status":          self.auth_status,
-            "auth_cookie_names":    list(self.auth_cookies.keys()),
-            "nuclei_asked":         self.nuclei_asked,
-            "nuclei_chosen":        self.nuclei_chosen,
-            "nuclei":               _nuc,
-            "xss_asked":            self.xss_asked,
-            "xss_chosen":           self.xss_chosen,
-            "xss":                  self.xss_results,
-            "js":                   self.js_results,
-            "tech_summary":         self.tech_summary,
-            "extra_checks":         self.extra_results,
-            "stages":               self.summary,
-        }
+        t0 = time.time()
+        try:
+            os.environ.update(env_keys)
+            rc, _lines, killed, _stalled = _stream_tool(
+                reconx_zap.command(zap, str(plan_f), home, reconx_zap.free_port()),
+                timeout=(max_min + 2 * spider_min + 15) * 60, log=self.log, label="zap",
+                line_cb=line_cb, status=status, stop_check=_INT.stage_skip)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            log_f.close()
+            shutil.rmtree(home, ignore_errors=True)   # its session DB holds the login request
 
-        html_doc = f"""<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
-<meta http-equiv="Content-Security-Policy"
-      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'none';
-               img-src data:; connect-src 'none'; form-action 'none';" />
-<title>ReconX v{VERSION} Report — {esc(self.target)}</title>
-<style>
-  * {{ box-sizing: border-box; }}
-  body {{ font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Arial;
-          margin: 0; padding: 20px 28px; background: #0b0f14; color: #e6edf3; }}
-  .card {{ background: #0f1620; border: 1px solid #1f2a37; border-radius: 14px;
-           padding: 18px 20px; margin: 14px 0;
-           box-shadow: 0 4px 16px rgba(0,0,0,.3); }}
-  h1 {{ margin: 0 0 4px 0; font-size: 22px; }}
-  h2 {{ margin: 0 0 12px 0; font-size: 15px; color: #94a3b8; text-transform: uppercase;
-        letter-spacing: .06em; }}
-  .muted  {{ color: #4a5568; font-size: 12px; margin-top: 4px; }}
-  .scroll {{ max-height: 540px; overflow: auto; }}
-  .grid   {{ display: grid; gap: 12px;
-             grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }}
-  .stat   {{ background: #0b1220; border: 1px solid #1f2a37; border-radius: 10px;
-             padding: 14px 16px; }}
-  .stat .label {{ font-size: 11px; color: #4a5568; text-transform: uppercase;
-                  letter-spacing: .08em; margin-bottom: 4px; }}
-  .stat .value {{ font-size: 28px; font-weight: 700; color: #e2e8f0; }}
-  code {{ background: #0b1220; padding: 2px 5px; border-radius: 4px; }}
-  .findings-table {{ width: 100%; border-collapse: collapse; font-size: 12.5px; }}
-  .findings-table th {{ text-align: left; color: #94a3b8; font-weight: 600;
-                        padding: 8px 10px; border-bottom: 1px solid #1f2a37;
-                        text-transform: uppercase; font-size: 10.5px; letter-spacing: .04em; }}
-  .findings-table td {{ padding: 8px 10px; border-bottom: 1px solid #161e29; vertical-align: top; }}
-  .findings-table tr:hover td {{ background: #0b1220; }}
-  .exec-banner {{ display: flex; align-items: center; gap: 18px; }}
-  .exec-badge {{ font-size: 26px; font-weight: 800; padding: 10px 22px; border-radius: 12px;
-                color: #0b0f14; letter-spacing: .04em; }}
-</style>
-</head>
-<body>
-
-<h1>ReconX v{VERSION} — Security Report</h1>
-<div class="muted">
-  Target: <strong style="color:#e2e8f0">{esc(self.target)}</strong>
-  &nbsp;·&nbsp; {esc(self.ts)}
-  &nbsp;·&nbsp; WAF: {esc(", ".join(self.waf_fingerprint) or "none detected")}
-  &nbsp;·&nbsp; Auth session: <strong>{_auth_status}</strong>
-</div>
-
-<!-- v6.17: Executive Summary -->
-<div class="card">
-  <h2>Executive Summary</h2>
-  <div class="exec-banner">
-    <div class="exec-badge" style="background:{_risk_color}">{esc(_risk_level)}</div>
-    <div>
-      <div style="font-size:13px;color:#cbd5e1">Total risk score: <strong>{_overall_score}</strong></div>
-      <div class="muted" style="margin-top:4px">
-        Nuclei: {_crit} critical, {_high} high, {_med} medium &nbsp;·&nbsp;
-        XSS: {_xss_count} &nbsp;·&nbsp;
-        CORS/Takeover/Bucket: {_extra_total_vuln} &nbsp;·&nbsp;
-        High-risk technology: {_tech_high} host(s)
-      </div>
-    </div>
-  </div>
-</div>
-
-<!-- Stats -->
-<div class="card grid">
-  <div class="stat">
-    <div class="label">Alive Hosts</div>
-    <div class="value">{_s3_count}</div>
-  </div>
-  <div class="stat">
-    <div class="label">Total URLs</div>
-    <div class="value">{_s4_count}</div>
-  </div>
-  <div class="stat">
-    <div class="label">Authenticated URLs</div>
-    <div class="value">{_s8_count}</div>
-  </div>
-  <div class="stat">
-    <div class="label">Nuclei Risk</div>
-    <div class="value" style="color:{_nuc_risk_color}">{_nuc_risk_level if _nuc_ran and not _nuc_failed else _security_label}</div>
-  </div>
-</div>
-
-<!-- Nuclei findings -->
-<div class="card">
-  <h2>Nuclei Scan (alive hosts)</h2>
-  {f'<div style="background:rgba(220,38,38,.12);border:1px solid #dc2626;border-radius:8px;padding:10px 14px;margin-bottom:10px;color:#fca5a5;font-size:13px"><strong>⚠ Nuclei exited with an error:</strong> {_nuc_error} — the result below does NOT necessarily mean the target is clean; the scan may not have completed.</div>' if _nuc_failed else ''}
-  {f'<div style="background:rgba(249,115,22,.12);border:1px solid #f97316;border-radius:8px;padding:10px 14px;margin-bottom:10px;color:#fdba74;font-size:13px"><strong>⚠ Scan was interrupted (Ctrl+C):</strong> {_nuc_error} — not all targets/templates may have been tested.</div>' if (_nuc_interrupted and not _nuc_failed) else ''}
-  <div class="muted">Status: {_nuc_status} — severity breakdown: {_s7_sev_txt}</div>
-  {_nuc_meta_html}
-  {f'<div style="margin:14px 0">{_nuc_chart}</div>' if _nuc_chart else ''}
-  {_nuc_table or ('<div class="muted">Scan completed — 0 findings.</div>' if _nuc_ran else '<div class="muted">Nuclei scan not run.</div>')}
-</div>
-
-<!-- XSS findings -->
-<div class="card">
-  <h2>XSS Scan (Dalfox)</h2>
-  {f'<div style="background:rgba(220,38,38,.12);border:1px solid #dc2626;border-radius:8px;padding:10px 14px;margin-bottom:10px;color:#fca5a5;font-size:13px"><strong>⚠ Dalfox exited with an error:</strong> {_xss_error} — the result below does NOT necessarily mean the target is clean; the scan may not have completed.</div>' if _xss_failed else ''}
-  {f'<div style="background:rgba(249,115,22,.12);border:1px solid #f97316;border-radius:8px;padding:10px 14px;margin-bottom:10px;color:#fdba74;font-size:13px"><strong>⚠ Scan was interrupted (Ctrl+C):</strong> {_xss_error} — not all targets may have been tested.</div>' if (_xss_interrupted and not _xss_failed) else ''}
-  <div class="muted">Findings: {_xss_count} — RISK: <strong style="color:{_xss_risk_color}">{_xss_risk_level if _xss_ran else 'N/A'}</strong></div>
-  {_xss_meta_html}
-  {_xss_table or ('<div class="muted">Scan completed — 0 findings.</div>' if _xss_ran else '<div class="muted">XSS scan not run.</div>')}
-</div>
-
-<!-- Extra checks -->
-<div class="card">
-  <h2>Extra Security Checks — CORS / Subdomain Takeover / Cloud Bucket</h2>
-  <div class="muted">
-    CORS: {esc(str(_extra.get('cors_checked','?')))} checked, {esc(str(_extra.get('cors_vulnerable',0)))} finding(s) &nbsp;·&nbsp;
-    Takeover: {esc(str(_extra.get('takeover_checked','?')))} checked, {esc(str(_extra.get('takeover_vulnerable',0)))} finding(s) &nbsp;·&nbsp;
-    Bucket: {esc(str(_extra.get('bucket_checked','?')))} checked, {esc(str(_extra.get('bucket_public',0)))} public
-  </div>
-  {_extra_table or '<div class="muted" style="margin-top:10px">No findings.</div>'}
-</div>
-
-<!-- JS secrets -->
-<div class="card">
-  <h2>JS Endpoints / Secrets</h2>
-  <div class="muted">Endpoints: {_js_endpoints} — Secrets: {_js_secrets}</div>
-  <div class="scroll"><pre style="font-size:11px">{esc(_js_txt) or "JS analysis not run."}</pre></div>
-</div>
-
-<!-- Tech priority -->
-<div class="card">
-  <h2>Technology-Based Priority (stage 11)</h2>
-  <div class="muted">Ranked hosts by cumulative tech risk score</div>
-  <div class="scroll"><pre style="font-size:11px">{esc(_tech_txt) or "Tech prioritisation not run."}</pre></div>
-</div>
-
-<!-- Authenticated URLs -->
-<div class="card">
-  <h2>Authenticated (Post-Login) URLs</h2>
-  <div class="muted">Login status: {_auth_status} — cookies: {esc(", ".join(self.auth_cookies.keys()) or "none")}</div>
-  <div class="scroll"><pre style="font-size:11px">{esc(auth_urls_txt) or "(no authenticated URLs collected)"}</pre></div>
-</div>
-
-<!-- URLs -->
-<div class="card">
-  <h2>All Discovered URLs</h2>
-  <div class="muted">Source: {esc(str(stage4))}</div>
-  <div class="scroll"><pre style="font-size:11px">{esc(urls_txt)}</pre></div>
-</div>
-
-<!-- Adaptive timeline -->
-<div class="card">
-  <h2>Adaptive Rate Timeline</h2>
-  <div class="scroll"><pre style="font-size:11px">{esc(_safe_json(self.adaptive_events))}</pre></div>
-</div>
-
-<!-- Full metadata -->
-<div class="card">
-  <h2>Full Scan Metadata</h2>
-  <div class="scroll"><pre style="font-size:11px">{esc(_safe_json(meta))}</pre></div>
-</div>
-
-</body>
-</html>
-"""
-        rp.write_text(html_doc, encoding="utf-8", errors="replace")
-        return rp
+        secrets = [cred["user"], cred["password"]] + [p.split("=", 1)[-1].strip()
+                                                      for p in cred["cookie"].split(";") if "=" in p]
+        for f in ("zap_report.json", "zap_auth.json", "zap_console.log"):
+            reconx_zap.redact_file(d / f, secrets)
+        alerts = reconx_zap.parse_report(d / "zap_report.json")
+        if auth["mode"] == "browser":
+            auth.update(reconx_zap.parse_auth_report(d / "zap_auth.json"))
+        by_sev = {}
+        for a in alerts:
+            by_sev[a["severity"]] = by_sev.get(a["severity"], 0) + 1
+        done = (d / "zap_report.json").exists()
+        res = {"status": "done" if done and not killed else "partial" if done else "failed",
+               "zap": zap, "start_urls": start, "seeds": len(seeds), "auth": auth,
+               "duration_sec": round(time.time() - t0, 1), "alerts": alerts}
+        (d / "zap_alerts.json").write_text(json.dumps(res, indent=2, ensure_ascii=False), encoding="utf-8")
+        self.summary["stage18"] = {"status": res["status"], "alerts": len(alerts), "auth": auth["mode"],
+                                   "auth_ok": auth["ok"], "seeds": len(seeds),
+                                   "duration_sec": res["duration_sec"],
+                                   **{f"sev_{k}": v for k, v in by_sev.items()}}
+        if not done:
+            err(f"ZAP produced no report (exit {rc}); see {d / 'zap_console.log'}")
+            return
+        if auth["mode"] == "browser":
+            if auth["ok"]:
+                ok("ZAP: authentication worked — pages behind the login were scanned")
+            else:
+                failed = ", ".join(k for k, v in auth["checks"].items() if not v) or "no report"
+                warn(f"ZAP: authentication did not succeed ({failed}) — results cover the "
+                     f"unauthenticated surface. Check the credentials and the login URL.")
+        for a in alerts[:10]:
+            sub(f"[{a['severity'].upper()}] {a['name']}" + (f" · param {a['param']}" if a["param"] else "")
+                + f" · {a['count']} instance(s)")
+        ok(f"ZAP: {len(alerts)} alert group(s) — "
+           + ", ".join(f"{by_sev[k]} {k}" for k in ("high", "medium", "low", "info") if by_sev.get(k)))
 
     def _open_report_with_ai_bridge(self, report_path) -> bool:
         """Open the report THROUGH the local AI bridge instead of over file://.
@@ -10893,34 +10894,17 @@ class ReconPipeline:
         except Exception as _je:
             sf.write_text(json.dumps({"error": str(_je), "target": self.target}), encoding="utf-8")
 
-        # v8.1-fix: "FULL Report" (build_full_report, asagida) ve interaktif
-        # report_builder.py raporu daha once HER TARAMADA IKISI DE uretiliyordu —
-        # ayni veriyi iki kez isleyip iki ayri HTML dosyasi yaziyordu, ama pratikte
-        # sadece report_builder'in raporu aciliyordu (target_rp = report_path or
-        # full_report → report_path her zaman kazaniyor). Bu, kullanicinin "gereksiz
-        # kod/bloat kaldirilsin" istegiyle dogrudan cakisan, olcumlenebilir bir israftı.
-        # Artik report_builder ONCE deneniyor; FULL Report SADECE report_builder
-        # gercekten basarisiz olursa (import hatasi VEYA calisirken exception) devreye
-        # giren gercek bir fallback — normal/basarili akiste hic calismiyor.
         report_path = None
         try:
             from report_builder import build_report
             report_path = build_report(self.out, self.target, self.summary)
             ok(f"Report: {report_path}")
-        except ImportError:
-            warn("report_builder.py not found — falling back to FULL report")
         except Exception as e:
-            warn(f"Report error: {e} — falling back to FULL report")
+            err(f"Report could not be written: {e}")
+            self.log.exception("report_builder failed")
+            warn(f"Rebuild it after fixing the cause: python3 reconX.py --report {self.out}")
 
-        full_report = None
-        if not report_path:
-            try:
-                full_report = self.build_full_report()
-                ok(f"FULL Report (fallback): {full_report}")
-            except Exception as e:
-                warn(f"FULL report error: {e}")
-
-        target_rp = report_path or full_report
+        target_rp = report_path
         # A scan started from the open report rewrites that same file. The
         # page reloads itself. Opening a browser here would add a second tab.
         in_place = os.environ.get("RECONX_REPORT_IN_PLACE") == "1"
@@ -10947,8 +10931,7 @@ class ReconPipeline:
         print(f"  {C.BLUE}Output      : {self.out}{C.RESET}")
         if report_path:
             print(f"  {C.BLUE}Report      : {report_path}{C.RESET}")
-        if full_report:
-            print(f"  {C.BLUE}FULL Report : {full_report}{C.RESET}")
+            print(f"  {C.BLUE}Exports     : {self.out}/findings.json · findings.csv · report.md{C.RESET}")
         print(f"  {C.BLUE}Log         : {self.out}/pipeline.log{C.RESET}")
         if self.scan_diff:
             print(f"  {C.BLUE}Delta       : {self.out}/DIFF.json{C.RESET}")
@@ -11412,6 +11395,8 @@ class ReconPipeline:
             11: self.stage11_tech_priority, 12: self.stage12_extra_checks,
             13: self.stage13_api_discovery,
             14: self.stage14_network,  15: self.stage15_open_redirect,
+            16: self.stage16_posture,  17: self.stage17_cti,
+            18: self.stage18_zap,
         }
 
         wants_login = bool(self.login_url or self.raw_cookie or self.request_file)
@@ -11449,9 +11434,9 @@ class ReconPipeline:
                     _INT.reset()
             # Recon only. XSS, Nuclei, JS, API and open redirect stay on the
             # Scan Center so they run after the report, against this corpus.
-            run_stages = stages or [4, 5, 8, 9, 11, 14]
+            run_stages = stages or [4, 5, 8, 9, 11, 14, 16, 17]
         else:
-            run_stages = stages or [1, 2, 3, 4, 5, 8, 9, 11, 14]
+            run_stages = stages or [1, 2, 3, 4, 5, 8, 9, 11, 14, 16, 17]
 
         # -s ile acikca stage secildiyse kullanicinin secimi aynen kullanilir
         # (stage 8 istemeden zorla eklenmez); yalniz login/cookie verilip de
@@ -11473,7 +11458,8 @@ class ReconPipeline:
         # tamamen bypass eder — full pipeline hicbir onay beklemeden calisir.
         interactive = stages is None and not self.auto_mode
         if stages is None:
-            info("Recon pass: subdomains, URLs, parameters, technology, IPs and ports. "
+            info("Recon pass: subdomains, URLs, parameters, technology, IPs and ports, "
+                 "security posture and threat intelligence. "
                  "XSS, Nuclei, JS analysis, API discovery, open redirect, CORS, "
                  "takeover and cloud buckets run afterwards from the report Scan Center.")
         if self.auto_mode:
@@ -11561,6 +11547,10 @@ class ReconPipeline:
                 else:
                     if _snap:
                         self._merge_stage_sets(n, _snap)
+                    if _INT.skipped_tools:
+                        st = self.summary.setdefault(f"stage{n}", {})
+                        if isinstance(st, dict):
+                            st["skipped_tools"] = list(_INT.skipped_tools)
                     # A stage that finished while a skip/hard flag was raised only
                     # produced partial data — mark it so, so resume re-runs it.
                     status = "partial" if (_INT.stage_skip() or _INT.hard()
@@ -11660,6 +11650,7 @@ _TOOL_CHECKS = [
     ("trufflehog",        "recommended", "Scan Center — JS secret detection on the downloaded scripts"),
     ("interactsh-client", "optional",    "Stage 6 — blind-XSS OOB callback"),
     ("tor",               "optional",    "Automatic IP rotation when blocked"),
+    ("zaproxy",           "optional",    "Stage 18 — OWASP ZAP active scan (sudo apt install zaproxy)"),
 ]
 
 _PY_CHECKS = [
@@ -11669,6 +11660,8 @@ _PY_CHECKS = [
     ("stem",      "optional",    "Tor control port — automatic IP rotation"),
     ("selenium",  "optional",    "Stage 6 — headless XSS proof screenshots (needs chromedriver too)"),
     ("anthropic", "optional",    "AI Analysis panel in the report (reconx_ai.py)"),
+    ("dns",       "optional",    "Stages 16/17 — SPF/DMARC and ASN lookups (dnspython; falls back to dig)"),
+    ("cryptography", "optional", "Stage 16 — certificate issuer and expiry when the chain is untrusted"),
 ]
 
 _SEV_STYLE = {
@@ -11694,7 +11687,11 @@ def run_doctor(cfg, config_path=None) -> int:
 
     print(f"\n{C.BOLD}External tools{C.RESET}")
     for name, severity, why in _TOOL_CHECKS:
-        present = bool(_pd_httpx()) if name == "httpx" else tool_exists(name)
+        if name == "zaproxy":
+            import reconx_zap
+            present = bool(reconx_zap.find_zap(str(_cfg_get(cfg, "zap", "path", default="") or "")))
+        else:
+            present = bool(_pd_httpx()) if name == "httpx" else tool_exists(name)
         _doctor_row(present, name, severity, why)
         if not present and severity == "critical":
             missing_critical.append(name)
@@ -11709,6 +11706,15 @@ def run_doctor(cfg, config_path=None) -> int:
         _doctor_row(present, mod, severity, why)
         if not present and severity == "critical":
             missing_critical.append(mod)
+
+    print(f"\n{C.BOLD}Threat intelligence keys{C.RESET} {C.DIM}(stage 17 — all optional){C.RESET}")
+    if not bool(_cfg_get(cfg, "cti", "enabled", default=True)):
+        sub("cti.enabled is false — stage 17 is skipped")
+    for _k, _why in (("virustotal", "not set — VirusTotal domain verdicts are skipped"),
+                     ("abusech", "not set — URLhaus malware-URL lookup is skipped"),
+                     ("otx", "not set — OTX works without a key; a key raises the rate limit"),
+                     ("urlscan", "not set — urlscan.io works without a key; a key raises the rate limit")):
+        _doctor_row(bool(get_api_key(cfg, _k)), f"api_keys.{_k}", "optional", _why)
 
     print(f"\n{C.BOLD}Configuration & paths{C.RESET}")
     cfg_p = Path(config_path) if config_path else CFG_FILE
@@ -11855,20 +11861,76 @@ def preflight_warn(cfg):
         sub(f"{color}{name}{C.RESET} — {why}")
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
+# ═══════════════════════════════════════════════════════════════════════════
+# Report-only rebuild and CI exit code
+# ═══════════════════════════════════════════════════════════════════════════
+_SEV_LEVEL = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+
+
+def fail_on_exit_code(session_dir, threshold: str) -> int:
+    """0 when no finding reaches threshold, 3 when one does, 2 when the
+    session has no findings.json (no report was written)."""
+    f = Path(session_dir) / "findings.json"
+    try:
+        findings = (json.loads(f.read_text(encoding="utf-8")) or {}).get("findings") or []
+    except (OSError, ValueError) as e:
+        err(f"--fail-on: cannot read {f}: {e}")
+        return 2
+    level = _SEV_LEVEL[threshold]
+    hits = [x for x in findings if _SEV_LEVEL.get(x.get("severity"), 0) >= level]
+    if hits:
+        warn(f"--fail-on {threshold}: {len(hits)} finding(s) at or above {threshold} — exit 3")
+        return 3
+    ok(f"--fail-on {threshold}: no finding at or above {threshold}")
+    return 0
+
+
+def rebuild_report(session: str, domain: str, fail_on: str = None) -> int:
+    out_root = Path((os.environ.get("RECONX_OUTPUT_DIR") or "").strip() or (BASE_DIR / "output"))
+    if session:
+        sd = Path(session).expanduser().resolve()
+    elif domain:
+        host = _split_host_port(domain)[0] or _extract_domain_from_any(domain) or domain
+        found = find_sessions(out_root, target_slug(host))
+        if not found:
+            err(f"--report: no session for {host} under {out_root}")
+            return 2
+        sd = found[0][0]
+    else:
+        err("--report needs a session directory or -d TARGET")
+        return 2
+    if not (sd / "checkpoints").is_dir():
+        err(f"--report: not a ReconX session directory: {sd}")
+        return 2
+    target = read_state_file(sd).get("target") or ""
+    if not target:
+        try:
+            target = (json.loads((sd / "SUMMARY.json").read_text(encoding="utf-8")) or {}).get("target", "")
+        except (OSError, ValueError):
+            target = ""
+    from report_builder import build_report
+    path = build_report(sd, target or sd.name.rsplit("_", 2)[0])
+    ok(f"Report   : {path}")
+    ok(f"Exports  : {sd / 'findings.json'} · findings.csv · report.md")
+    return fail_on_exit_code(sd, fail_on) if fail_on else 0
+
+
 def main():
     # Scan Center starts one process per button. The logo would otherwise
     # fill the live console on every click; the stage header is the label.
-    show_banner = not any(a in sys.argv for a in ("-h", "--help", "--session-dir"))
+    show_banner = not any(a in sys.argv for a in ("-h", "--help", "--session-dir", "--report", "--version"))
     if show_banner:
         _bw = 55
         _lines = [
-            f"ReconX  ·  Sequential Bug-Bounty Scanner  ·  v{VERSION}",
+            f"ReconX v{VERSION}  ·  Attack-surface assessment",
             "",
-            "Recon → subs, URLs, tech, IPs, ports",
-            "XSS, templates, JS, API, redirect: after",
-            "the report, from Scan Center",
-            "AI Analysis: Claude ranks what to test, in the report",
+            "Recon   subdomains, hosts, URLs, tech, ports,",
+            "        security posture, threat intelligence",
+            "Scans   XSS, templates, JS, API, open redirect",
+            "        (report Scan Center)",
+            "Output  report.html · report.md · findings.json/csv",
             "",
+            "Authorized testing only",
             "linkedin.com/in/2u1fuk4r",
         ]
         _box = "\n".join(f"  ║ {ln.ljust(_bw)} ║" for ln in _lines)
@@ -11883,14 +11945,19 @@ def main():
 {_box}
   ╚{'═' * (_bw + 2)}╝{C.RESET}""")
 
-    p = argparse.ArgumentParser(description=f"ReconX Bug Bounty Scanner v{VERSION}")
+    p = argparse.ArgumentParser(
+        description=f"ReconX v{VERSION} — reconnaissance and attack-surface assessment",
+        epilog="Exit codes: 0 ok · 1 doctor found a critical gap · 2 usage or session error · "
+               "3 --fail-on threshold reached.")
+    p.add_argument("--version", action="version", version=f"ReconX {VERSION}")
     p.add_argument("-d", "--domain",    required=False, default=None)
     p.add_argument("-u", "--url",       nargs="+", dest="urls", metavar="URL")
     p.add_argument("-U", "--url-file",  dest="url_file", metavar="FILE")
     p.add_argument("--single",          dest="single", metavar="TARGET")
     p.add_argument("-s", "--stages",    nargs="+", type=int)
-    for i in range(1, 16):
-        p.add_argument(f"--stage{i}", action="store_true", help=f"Run only stage {i}")
+    for i in range(1, 19):
+        p.add_argument(f"--stage{i}", action="store_true",
+                       help=f"Run only stage {i} ({STAGE_TITLES.get(i, '')})")
     # On-demand scan sub-selector: restrict stage 12 (passive checks) to one
     # check so the report can expose CORS / Takeover / Bucket as separate buttons.
     p.add_argument("--check", nargs="+", dest="checks", metavar="NAME",
@@ -11924,6 +11991,24 @@ def main():
     # (and ignored) so existing cron jobs / wrapper scripts keep working.
     p.add_argument("--no-legal",        action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--config",          default=str(CFG_FILE))
+    scope_grp = p.add_argument_group("Scope")
+    scope_grp.add_argument("--scope", dest="scope", action="append", default=[], metavar="RULE|FILE",
+                           help="Extra in-scope rule or rule file, repeatable: host, *.domain, "
+                                "host/path, CIDR or re:<regex>. The target and its subdomains are "
+                                "always in scope.")
+    scope_grp.add_argument("--exclude", dest="exclude", action="append", default=[], metavar="RULE|FILE",
+                           help="Out-of-scope rule or rule file, repeatable (same syntax). Matching "
+                                "hosts and URLs are dropped before any stage touches them. Rules are "
+                                "saved in the session, so --resume and Scan Center runs keep them.")
+    out_grp = p.add_argument_group("Reporting")
+    out_grp.add_argument("--report", dest="report", nargs="?", const="", default=None, metavar="SESSION",
+                         help="Rebuild report.html and the findings exports (findings.json, "
+                              "findings.csv, report.md) for a session directory, or for the latest "
+                              "session of -d TARGET, then exit. No scanning.")
+    out_grp.add_argument("--fail-on", dest="fail_on", default=None,
+                         choices=["critical", "high", "medium", "low", "info"],
+                         help="Exit with code 3 when the session has a finding at or above this "
+                              "severity (for CI and scheduled runs).")
     p.add_argument("--session-dir",     dest="session_dir", default=None, metavar="DIR",
                    help="Run against this exact existing session directory (implies "
                         "--resume). Used by the report's on-demand Scan buttons to "
@@ -11994,6 +12079,9 @@ def main():
     if args.doctor:
         sys.exit(run_doctor(cfg, config_path=args.config))
 
+    if args.report is not None:
+        sys.exit(rebuild_report(args.report, args.domain, args.fail_on))
+
     default_scheme = (_cfg_get(cfg, "settings", "default_scheme", default="https") or "https").strip()
 
     url_targets = []
@@ -12015,7 +12103,7 @@ def main():
     url_targets = list(dict.fromkeys(url_targets))
 
     stage_flags = [i for i in range(1, 6) if getattr(args, f"stage{i}")]
-    for sf in (6, 7, 8, 9, 10, 11, 12, 13, 14, 15):
+    for sf in range(6, 19):
         if getattr(args, f"stage{sf}", False):
             stage_flags.append(sf)
     if stage_flags and args.stages:
@@ -12108,7 +12196,7 @@ def main():
             k, v = kv.split("=", 1)
             extra_fields[k.strip()] = v.strip()
 
-    ReconPipeline(
+    pipe = ReconPipeline(
         domain, cfg,
         resume=do_resume,
         session_dir=resume_dir,
@@ -12136,7 +12224,12 @@ def main():
         ai_bridge_disabled=args.no_ai,
         only_checks=args.checks,
         service_port=service_port,
-    ).run(stages=stages)
+        scope_include=args.scope,
+        scope_exclude=args.exclude,
+    )
+    pipe.run(stages=stages)
+    if args.fail_on:
+        sys.exit(fail_on_exit_code(pipe.out, args.fail_on))
 
 if __name__ == "__main__":
     main()

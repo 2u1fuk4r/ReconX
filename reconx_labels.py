@@ -58,8 +58,13 @@ PHRASES = (
 )
 
 _TITLE = {k.lower(): title for k, title in ACTIVITY}
+# A name that is part of a path, a file name or a flag is not prose:
+# "~/nuclei-templates", "nmap.txt" and "naabu_not_installed" stay as written.
+# "dalfox not installed" also keeps the binary: that is the name to install.
 _ACTIVITY_RE = re.compile(
-    r"\b(" + "|".join(re.escape(k) for k, _ in sorted(ACTIVITY, key=lambda kv: -len(kv[0]))) + r")\b",
+    r"(?<![\w/.\-])("
+    + "|".join(re.escape(k) for k, _ in sorted(ACTIVITY, key=lambda kv: -len(kv[0])))
+    + r")(?![\w/\-]|\.\w|\s+(?:\([^)]*\)\s+)?(?:is\s+)?not\s+(?:installed|found))",
     re.I,
 )
 
@@ -84,7 +89,12 @@ def public_text(msg) -> str:
     text = str(msg if msg is not None else "")
 
     def repl(m):
-        return _TITLE.get(m.group(1).lower(), m.group(1))
+        title = _TITLE.get(m.group(1).lower(), m.group(1))
+        # "nuclei scan started" must not become "... scan scan started".
+        last = title.rsplit(" ", 1)[-1]
+        if re.match(rf"\s+{re.escape(last)}\b", text[m.end():], re.I):
+            title = title[: -len(last)].rstrip() or title
+        return title
 
     return _ACTIVITY_RE.sub(repl, text)
 

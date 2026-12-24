@@ -500,6 +500,31 @@ def build_evidence(scan_dir, redact_secrets: bool = True, limits: dict = None) -
         "findings": oredir_findings,
     }
 
+    # Stage 16 / 17: weaknesses and intel signals, already grouped by check id.
+    for key, rel in (("security_posture", "16_posture/posture.json"),
+                     ("threat_intel", "17_cti/cti.json")):
+        try:
+            data = json.loads((Path(scan_dir) / rel).read_text(encoding="utf-8")) or {}
+        except (OSError, ValueError):
+            data = {}
+        ev[key] = {"ran": bool(data), "issues": [
+            {"id": g.get("id"), "severity": g.get("severity"), "title": g.get("title"),
+             "targets": (g.get("targets") or [])[:10], "evidence": (g.get("evidence") or [])[:5]}
+            for g in data.get("issues") or []]}
+
+    # Stage 18: ZAP alert groups (already redacted of credentials).
+    try:
+        zap = json.loads((Path(scan_dir) / "18_zap" / "zap_alerts.json").read_text(encoding="utf-8")) or {}
+    except (OSError, ValueError):
+        zap = {}
+    ev["zap"] = {"ran": bool(zap), "authenticated": bool((zap.get("auth") or {}).get("ok")),
+                 "alerts": [{"name": a.get("name"), "severity": a.get("severity"),
+                             "confidence": a.get("confidence"), "param": a.get("param"),
+                             "cwe": a.get("cwe"), "count": a.get("count"),
+                             "urls": [i.get("uri", "")[:200] for i in (a.get("instances") or [])[:5]],
+                             "attack": [i.get("attack", "")[:160] for i in (a.get("instances") or [])[:2]]}
+                            for a in (zap.get("alerts") or [])[:60]]}
+
     # Stages the operator has not run yet. Silence here is not a clean result.
     _NOT_RUN = {
         "stage6": "XSS has not been run",
@@ -509,6 +534,9 @@ def build_evidence(scan_dir, redact_secrets: bool = True, limits: dict = None) -
         "stage13": "API discovery has not been run",
         "stage14": "Port scan has not been run",
         "stage15": "Open-redirect check has not been run",
+        "stage16": "Security posture (headers, TLS, SPF/DMARC) has not been run",
+        "stage17": "Threat intelligence lookups have not been run",
+        "stage18": "ZAP active scan has not been run — injection classes beyond XSS are untested",
     }
     not_run = []
     for key, note in _NOT_RUN.items():
@@ -711,6 +739,33 @@ unless the second section actively supports the first — and say so in chain.
 coverage_gaps must include every entry in not_run.
 Order the leads by how well the pack supports them, not by the scanner's label.\
 """
+
+# Output language. The note goes after the task, never into the system prompt
+# or the evidence block, so both stay byte-identical and the prompt cache still
+# hits. Keys, enum values and quoted evidence stay as they are: the report reads
+# the keys, and a translated evidence record would no longer be verbatim.
+LANG_NOTES = {
+    "tr": ("Write every human-readable string in Turkish: verdict, coverage_gaps, lead "
+           "titles, vuln_class, why, data_check, chain, proves_it, false_positive_if, "
+           "dismissed items and reasons, next_recon, and the answer to a question. Keep "
+           "technical terms in their usual English form (XSS, IDOR, CORS, CSP, endpoint, "
+           "payload, header and cookie names). Keep commands, URLs, hosts, paths, "
+           "parameter names and every quoted evidence record exactly as they are. JSON "
+           "keys and the severity and confidence values stay in English."),
+}
+
+
+def norm_lang(value) -> str:
+    """'tr' or 'en'; anything else falls back to English."""
+    v = str(value or "").strip().lower()
+    return v if v in LANG_NOTES else "en"
+
+
+def _task_text(question: str, lang: str = "en") -> str:
+    task = question.strip() or ANALYSIS_TASK
+    note = LANG_NOTES.get(norm_lang(lang))
+    return f"{task}\n\n{note}" if note else task
+
 
 OUTPUT_SCHEMA = {
     "type": "object",
@@ -1146,7 +1201,7 @@ def _stop_ai_proc(proc):
 
 
 def analyze_via_cli_stream(evidence: dict, cfg: dict = None, question: str = "",
-                           on_event=None):
+                           on_event=None, lang: str = "en"):
     """analyze_via_cli, but reporting progress token by token as it happens.
 
     A full review of a large scan runs for ten minutes or more. Without this
@@ -1167,7 +1222,7 @@ def analyze_via_cli_stream(evidence: dict, cfg: dict = None, question: str = "",
     timeout = int(_ai_cfg(cfg, "cli_timeout_sec", 1800))
 
     ev_json = json.dumps(evidence, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-    prompt = f"<evidence_pack>\n{ev_json}\n</evidence_pack>\n\n" + (question.strip() or ANALYSIS_TASK)
+    prompt = f"<evidence_pack>\n{ev_json}\n</evidence_pack>\n\n" + _task_text(question, lang)
 
     def emit(kind, payload):
         if on_event:
@@ -1339,7 +1394,7 @@ def _cli_envelope_to_result(env_out: dict, model: str, effort: str,
 
 
 def analyze_via_cli(evidence: dict, cfg: dict = None, question: str = "",
-                    progress=None) -> dict:
+                    progress=None, lang: str = "en") -> dict:
     """Run the analysis through `claude -p` instead of the Anthropic API."""
     cfg = cfg or {}
     binpath = find_claude_cli()
@@ -1355,7 +1410,7 @@ def analyze_via_cli(evidence: dict, cfg: dict = None, question: str = "",
     timeout = int(_ai_cfg(cfg, "cli_timeout_sec", 1800))
 
     ev_json = json.dumps(evidence, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-    task = question.strip() or ANALYSIS_TASK
+    task = _task_text(question, lang)
     prompt = (f"<evidence_pack>\n{ev_json}\n</evidence_pack>\n\n{task}")
 
     cmd = [binpath, "-p", "--output-format", "json",
@@ -1479,7 +1534,7 @@ def analyze_via_cli(evidence: dict, cfg: dict = None, question: str = "",
 
 
 def analyze(evidence: dict, cfg: dict = None, question: str = "",
-            progress=None) -> dict:
+            progress=None, lang: str = "en") -> dict:
     """One Claude call over the evidence pack.
 
     Caching: the system prompt and the evidence pack are separate cached
@@ -1516,7 +1571,7 @@ def analyze(evidence: dict, cfg: dict = None, question: str = "",
         {"type": "text",
          "text": f"<evidence_pack>\n{ev_json}\n</evidence_pack>",
          "cache_control": {"type": "ephemeral"}},
-        {"type": "text", "text": question.strip() or ANALYSIS_TASK},
+        {"type": "text", "text": _task_text(question, lang)},
     ]
 
     kwargs = dict(
@@ -1616,7 +1671,7 @@ def _api_backend_ready(cfg: dict) -> bool:
 
 
 def run_analysis(evidence: dict, cfg: dict = None, question: str = "",
-                 progress=None) -> dict:
+                 progress=None, lang: str = "en") -> dict:
     """Dispatch to whichever backend can actually answer.
 
     `ai.backend`:
@@ -1633,20 +1688,20 @@ def run_analysis(evidence: dict, cfg: dict = None, question: str = "",
     backend = str(_ai_cfg(cfg, "backend", "auto")).strip().lower()
 
     if backend == "cli":
-        return analyze_via_cli(evidence, cfg=cfg, question=question, progress=progress)
+        return analyze_via_cli(evidence, cfg=cfg, question=question, progress=progress, lang=lang)
     if backend == "api":
-        return analyze(evidence, cfg=cfg, question=question, progress=progress)
+        return analyze(evidence, cfg=cfg, question=question, progress=progress, lang=lang)
 
     if not _api_backend_ready(cfg):
         if find_claude_cli():
             if progress:
                 progress("no Anthropic API key — using the claude CLI "
                          "(your Claude subscription) instead")
-            return analyze_via_cli(evidence, cfg=cfg, question=question, progress=progress)
-        return analyze(evidence, cfg=cfg, question=question, progress=progress)
+            return analyze_via_cli(evidence, cfg=cfg, question=question, progress=progress, lang=lang)
+        return analyze(evidence, cfg=cfg, question=question, progress=progress, lang=lang)
 
     try:
-        return analyze(evidence, cfg=cfg, question=question, progress=progress)
+        return analyze(evidence, cfg=cfg, question=question, progress=progress, lang=lang)
     except AIError as e:
         # The CLI backend does not use the API key OR the API account at all —
         # it runs on the Claude subscription. So nearly every way the API can
@@ -1667,14 +1722,14 @@ def run_analysis(evidence: dict, cfg: dict = None, question: str = "",
             progress(f"API backend unavailable ({msg[:90].rstrip('.')}…) — "
                      f"retrying through the claude CLI on your Claude subscription…")
         try:
-            return analyze_via_cli(evidence, cfg=cfg, question=question, progress=progress)
+            return analyze_via_cli(evidence, cfg=cfg, question=question, progress=progress, lang=lang)
         except AIError as cli_err:
             # Both failed: report both, or the operator fixes the wrong one.
             raise AIError(f"API backend: {msg}  ||  claude CLI: {cli_err}") from cli_err
 
 
 def analyze_scan(scan_dir, cfg: dict = None, question: str = "",
-                 redact_secrets: bool = True, progress=None) -> dict:
+                 redact_secrets: bool = True, progress=None, lang: str = "en") -> dict:
     """build_evidence + analyze, persisting both next to the report."""
     scan_dir = Path(scan_dir)
     if progress:
@@ -1685,7 +1740,8 @@ def analyze_scan(scan_dir, cfg: dict = None, question: str = "",
             json.dumps(ev, indent=2, ensure_ascii=False), encoding="utf-8")
     except Exception:
         pass
-    result = run_analysis(ev, cfg=cfg, question=question, progress=progress)
+    result = run_analysis(ev, cfg=cfg, question=question, progress=progress, lang=lang)
+    result["lang"] = norm_lang(lang)
     if not question.strip():
         try:
             (scan_dir / RESULT_FILE).write_text(
@@ -1799,7 +1855,34 @@ SCAN_TYPES = {
     "cors":         {"stage": 12, "check": "cors",     "label": "CORS",               "metric": ("stage12", "cors_vulnerable")},
     "takeover":     {"stage": 12, "check": "takeover", "label": "Subdomain Takeover", "metric": ("stage12", "takeover_vulnerable")},
     "bucket":       {"stage": 12, "check": "bucket",   "label": "Cloud Bucket",       "metric": ("stage12", "bucket_public")},
+    "posture":      {"stage": 16, "label": "Security Posture",          "metric": ("stage16", "issues")},
+    "cti":          {"stage": 17, "label": "Threat Intelligence",       "metric": ("stage17", "issues")},
+    "zap":          {"stage": 18, "label": "ZAP Active Scan",           "metric": ("stage18", "alerts"),
+                     "auth": True},
 }
+
+# Scan Center credential form -> environment of the reconX child. The values
+# live only in that process; they are never logged or written to the session.
+_ZAP_ENV = {"user": "RECONX_ZAP_USER", "password": "RECONX_ZAP_PASS",
+            "cookie": "RECONX_ZAP_COOKIE", "login_url": "RECONX_ZAP_LOGIN_URL"}
+
+
+def _scan_auth_env(auth) -> dict:
+    if not isinstance(auth, dict):
+        return {}
+    env = {}
+    for key, var in _ZAP_ENV.items():
+        v = auth.get(key)
+        if not isinstance(v, str) or not v or len(v) > 4096 or "\x00" in v:
+            continue
+        if key != "password" and ("\n" in v or "\r" in v):
+            continue
+        if key == "login_url" and not re.match(r"https?://", v, re.I):
+            continue
+        env[var] = v
+    if "RECONX_ZAP_USER" in env and "RECONX_ZAP_PASS" not in env:
+        env.pop("RECONX_ZAP_USER")
+    return env
 _SCAN_LOCK = threading.Lock()   # guards _SCAN_PROC + _SCAN_ACTIVE
 _SCAN_PROC = [None]             # running child Popen, or None
 _SCAN_ACTIVE = [None]          # scan type currently running, or None
@@ -2331,10 +2414,12 @@ class _Handler(BaseHTTPRequestHandler):
         body = self._read_body()
         question = str(body.get("question") or "").strip()[:2000]
         refresh = bool(body.get("refresh"))
+        lang = norm_lang(body.get("lang"))
 
         if not question and not refresh:
             cached = load_result(_SCAN_DIR)
-            if cached:
+            # A saved review in the other language is not an answer: run anew.
+            if cached and norm_lang(cached.get("lang")) == lang:
                 cached["cached"] = True
                 return self._json(200, cached)
 
@@ -2346,6 +2431,7 @@ class _Handler(BaseHTTPRequestHandler):
             result = analyze_scan(
                 _SCAN_DIR, cfg=_CFG, question=question,
                 redact_secrets=bool(_ai_cfg(_CFG, "redact_secrets", True)),
+                lang=lang,
             )
             return self._json(200, result)
         except AIError as e:
@@ -2368,6 +2454,7 @@ class _Handler(BaseHTTPRequestHandler):
             return self._json(403, {"error": "bad token"})
         body = self._read_body()
         question = str(body.get("question") or "").strip()[:2000]
+        lang = norm_lang(body.get("lang"))
 
         if not _BUSY.acquire(blocking=False):
             return self._json(429, {"error": "an analysis is already running"})
@@ -2460,8 +2547,9 @@ class _Handler(BaseHTTPRequestHandler):
                 return
 
             result = analyze_via_cli_stream(
-                ev, cfg=_CFG, question=question,
+                ev, cfg=_CFG, question=question, lang=lang,
                 on_event=lambda kind, payload: send({"t": kind, "v": payload}))
+            result["lang"] = lang
 
             persist(result)
             send({"t": "done", "v": result})
@@ -2617,6 +2705,10 @@ class _Handler(BaseHTTPRequestHandler):
                 argv += ["--check", spec["check"]]
 
             env = dict(os.environ)   # carries RECONX_RESOLVER (DoH proxy) etc.
+            for k in _ZAP_ENV.values():
+                env.pop(k, None)
+            if spec.get("auth"):
+                env.update(_scan_auth_env(body.get("auth")))
             # reconX is spawned with a pipe for stdout. Without this, Python
             # block-buffers prints and the Scan Center stays blank for minutes.
             env["PYTHONUNBUFFERED"] = "1"
@@ -2940,6 +3032,8 @@ def main():
                          "Omit it to use the most recent scan.")
     ap.add_argument("--config", default="", help="config.yaml path")
     ap.add_argument("--question", default="", help="ask about this scan instead of the full review")
+    ap.add_argument("--lang", default="en", choices=sorted(["en", *LANG_NOTES]),
+                    help="language the analysis is written in (default: en)")
     ap.add_argument("--port", type=int, default=0, help="bridge port (default: random free port)")
     ap.add_argument("--idle-timeout", type=int, default=0,
                     help="shut the bridge down after N idle seconds (0 = stay up until stopped)")
@@ -2988,7 +3082,8 @@ def main():
 
     try:
         res = analyze_scan(scan_dir, cfg=cfg, question=args.question,
-                           redact_secrets=not args.no_redact, progress=sub)
+                           redact_secrets=not args.no_redact, progress=sub,
+                           lang=args.lang)
     except AIError as e:
         err(f"AI analysis failed: {e}")
         return 1

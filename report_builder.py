@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 
 
-import json, math, re, html, shlex
+import csv, hashlib, io, json, math, re, html, shlex
 from pathlib import Path
 from datetime import datetime
 from urllib.parse import urlparse, parse_qs, parse_qsl
 
 from reconx_labels import public_activity
+import reconx_i18n
 
 
 # ── File helpers ───────────────────────────────────────────────────────────────
@@ -735,6 +736,11 @@ def _parse_js_secrets(d) -> dict:
     # secrets). Now: only type=="secret" detail records contribute, and
     # they contribute their plain "value" (the same string secrets.txt has)
     # so the existing value-based dedupe actually catches the duplicate.
+    try:
+        import reconx_secrets
+        reconx_secrets.summarise(detail)   # grade with the current rules, old scans too
+    except Exception:
+        pass
     secrets = list(secret_txt)
     for item in detail:
         if isinstance(item, dict):
@@ -901,40 +907,121 @@ def _reconx_version() -> str:
     return ""
 
 
+# ── Icons ─────────────────────────────────────────────────────────────────────
+# One stroke-icon set for the whole report. Callers keep passing the emoji they
+# always passed; _ico() maps it to a drawing, so an unmapped one still renders.
+_ICON_PATHS = {
+    "home":     '<path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>',
+    "compass":  '<circle cx="12" cy="12" r="9"/><path d="m15.5 8.5-2 5-5 2 2-5z"/>',
+    "map":      '<path d="M9 4 3 6.5V20l6-2.5 6 2.5 6-2.5V4l-6 2.5z"/><path d="M9 4v13.5M15 6.5V20"/>',
+    "search":   '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
+    "globe":    '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.7 3.8 5.7 3.8 9s-1.3 6.3-3.8 9c-2.5-2.7-3.8-5.7-3.8-9S9.5 5.7 12 3z"/>',
+    "server":   '<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/>',
+    "link":     '<path d="M10 14a4.5 4.5 0 0 0 6.4 0l3-3a4.5 4.5 0 0 0-6.4-6.4l-1.2 1.2"/><path d="M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1.2-1.2"/>',
+    "shuffle":  '<path d="M3 7h4l10 10h4M3 17h4l3-3M14 10l3-3h4"/><path d="m18 4 3 3-3 3M18 14l3 3-3 3"/>',
+    "sliders":  '<path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/>',
+    "folder":   '<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+    "key":      '<circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M16 7l3 3M14 9l2 2"/>',
+    "zap":      '<path d="M13 2 4 14h7l-1 8 9-12h-7z"/>',
+    "layers":   '<path d="m12 3 9 5-9 5-9-5z"/><path d="m3 13 9 5 9-5"/>',
+    "target":   '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/>',
+    "bug":      '<rect x="8" y="7" width="8" height="12" rx="4"/><path d="M12 7V4M9 4l1.5 2M15 4l-1.5 2M4 9l4 2M20 9l-4 2M3 14h5M21 14h-5M4 20l4-3M20 20l-4-3"/>',
+    "file":     '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h4"/>',
+    "redirect": '<path d="M4 18v-5a4 4 0 0 1 4-4h12"/><path d="m16 5 4 4-4 4"/>',
+    "radio":    '<circle cx="12" cy="12" r="2"/><path d="M7.8 16.2a6 6 0 0 1 0-8.4M16.2 7.8a6 6 0 0 1 0 8.4M4.9 19.1a10 10 0 0 1 0-14.2M19.1 4.9a10 10 0 0 1 0 14.2"/>',
+    "shield":   '<path d="M12 3 4.5 6v5.5c0 4.7 3.2 8.2 7.5 9.5 4.3-1.3 7.5-4.8 7.5-9.5V6z"/>',
+    "anchor":   '<circle cx="12" cy="5" r="2"/><path d="M12 7v14M5 13a7 7 0 0 0 14 0M8 11h8"/>',
+    "cloud":    '<path d="M7 18a4.5 4.5 0 0 1-.500-9A6 6 0 0 1 18 10.5a3.8 3.8 0 0 1-.500 7.5z"/>',
+    "sparkles": '<path d="m12 3 1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><path d="M19 15v4M17 17h4"/>',
+    "alert":    '<path d="M12 3 2.5 20h19z"/><path d="M12 10v5M12 17.5h.01"/>',
+    "eye":      '<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
+    "lock":     '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
+    "activity": '<path d="M3 12h4l3-8 4 16 3-8h4"/>',
+    "chart":    '<path d="M4 20V10M10 20V4M16 20v-7M21 20H3"/>',
+    "database": '<ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v6c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/>',
+    "code":     '<path d="m8 7-5 5 5 5M16 7l5 5-5 5M13.5 4l-3 16"/>',
+    "check":    '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
+    "calendar": '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/>',
+    "empty":    '<circle cx="12" cy="12" r="9" stroke-dasharray="3 3"/>',
+    "upload":   '<path d="M12 16V4M7 9l5-5 5 5M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/>',
+    "refresh":  '<path d="M20 11a8 8 0 0 0-14.3-4.2L4 9M4 4v5h5M4 13a8 8 0 0 0 14.3 4.2L20 15M20 20v-5h-5"/>',
+    "plug":     '<path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4"/>',
+    "flag":     '<path d="M5 21V4M5 4h12l-2 4 2 4H5"/>',
+    "tag":      '<path d="M3 12V4a1 1 0 0 1 1-1h8l9 9-9 9z"/><path d="M8 8h.01"/>',
+    "printer":  '<path d="M7 9V3h10v6M7 17H5a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2h-2"/><rect x="7" y="14" width="10" height="7"/>',
+    "crosshair": '<circle cx="12" cy="12" r="8"/><path d="M12 2v5M12 17v5M2 12h5M17 12h5"/>',
+    "help":     '<circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .8-1 1.5V14M12 17h.01"/>',
+}
+_EMOJI_ICON = {
+    "🏠": "home", "🧭": "compass", "🗺": "map", "🔍": "search", "🔎": "search",
+    "🌐": "globe", "💻": "server", "🔗": "link", "🔀": "shuffle", "⚙": "sliders",
+    "📂": "folder", "🔑": "key", "⚡": "zap", "🧩": "layers", "🎯": "target",
+    "💥": "bug", "🧨": "file", "↪": "redirect", "📡": "radio", "🛡": "shield",
+    "🪝": "anchor", "🪣": "cloud", "✨": "sparkles", "⚠": "alert", "🪞": "eye",
+    "🚪": "lock", "🔐": "lock", "🚀": "activity", "📊": "chart", "📈": "chart",
+    "💉": "database", "📝": "code", "📄": "file", "📜": "file", "📅": "calendar",
+    "✓": "check", "✅": "check", "◌": "empty",
+    "📤": "upload", "🐛": "bug", "🔄": "refresh", "🔌": "plug", "🏴": "flag",
+    "🏷": "tag", "🖨": "printer", "🚨": "alert", "🔥": "alert", "💚": "check",
+    "⊙": "crosshair", "❔": "help", "❓": "help",
+}
+
+
+def _ico(icon: str, size: int = 16) -> str:
+    """Emoji or icon name → inline SVG. Unknown input is returned escaped."""
+    raw = str(icon or "")
+    key = raw.replace("️", "").strip()
+    name = key if key in _ICON_PATHS else _EMOJI_ICON.get(key)
+    if not name:
+        return _e(raw)
+    return (f'<svg class="ico" width="{size}" height="{size}" viewBox="0 0 24 24" fill="none" '
+            f'stroke="currentColor" stroke-width="1.8" stroke-linecap="round" '
+            f'stroke-linejoin="round" aria-hidden="true">{_ICON_PATHS[name]}</svg>')
+
+
+def _ico_label(label: str, size: int = 14) -> str:
+    """"<emoji> Label" → icon + escaped label; a label with no icon is escaped."""
+    head, sep, rest = str(label or "").partition(" ")
+    icon = _ico(head, size)
+    if not sep or not icon.startswith("<svg"):
+        return _e(label)
+    return f"{icon} {_e(rest)}"
+
+
+_D3_FILE = Path(__file__).resolve().parent / "vendor" / "d3-7.9.0.min.js"
+_D3_CDN = "https://cdnjs.cloudflare.com/ajax/libs/d3/7.9.0/d3.min.js"
+
+
+def _d3_script() -> str:
+    """d3 for the Threat Map, inlined from vendor/. A <script src> to a CDN
+    made the report wait for the network before its own script ran, and
+    offline the map never drew. The CDN is only the fallback when the
+    vendored file is missing."""
+    try:
+        src = _D3_FILE.read_text(encoding="utf-8")
+    except OSError:
+        return f'<script src="{_D3_CDN}"></script>'
+    return "<script>" + src.replace("</script", "<\\/script") + "</script>"
+
+
+_TONES = ("red", "orange", "yellow", "blue", "green", "purple", "gray", "cyan")
+
+
 def _badge(text: str, color: str = "blue") -> str:
-    colors = {
-        "red":    ("#fde8ea", "#9f1239"),
-        "orange": ("#fff6ee", "#9a3412"),
-        "yellow": ("#fef6d8", "#854d0e"),
-        "blue":   ("#e7f1fb", "#1e4d73"),
-        "green":  ("#e7f6ee", "#067647"),
-        "purple": ("#f3eefe", "#5925dc"),
-        "gray":   ("#f3f4f6", "#4b5563"),
-        "cyan":   ("#e7f6f8", "#0e7490"),
-    }
-    bg, fg = colors.get(color, colors["blue"])
-    return (f'<span style="background:{bg};color:{fg};padding:2px 10px;border-radius:6px;'
-            f'font-size:11px;font-weight:600;letter-spacing:.3px;white-space:nowrap;'
-            f'border:1px solid {fg}22">'
-            f'{_e(text)}</span>')
+    tone = color if color in _TONES else "blue"
+    return f'<span class="badge tone-{tone}">{_e(text)}</span>'
 
 def _stat(val, label: str, color: str, icon: str) -> str:
-    cols = {"red":"#9f1239","orange":"#9a3412","blue":"#1e4d73","green":"#067647",
-            "yellow":"#854d0e","purple":"#5925dc","gray":"#4b5563"}
-    bgs  = {"red":"#fde8ea","orange":"#fff6ee","blue":"#e7f1fb",
-            "green":"#e7f6ee","yellow":"#fef6d8","purple":"#f3eefe",
-            "gray":"#f3f4f6"}
-    c  = cols.get(color, "#1e4d73")
-    bg = bgs.get(color, "#e7f1fb")
+    tone = color if color in _TONES else "blue"
     n  = f"{val:,}" if isinstance(val, int) else str(val)
-    return (f'<div class="stat-card" style="--accent:{c};--accent-bg:{bg}">'
-            f'<div class="stat-icon">{icon}</div>'
+    return (f'<div class="stat-card tone-{tone}">'
+            f'<div class="stat-icon">{_ico(icon, 18)}</div>'
             f'<div class="stat-val">{n}</div>'
             f'<div class="stat-lbl">{_e(label)}</div>'
             f'</div>')
 
 def _empty(msg: str = "No data recorded") -> str:
-    return f'<div class="empty-state"><span class="empty-icon">◌</span><span>{_e(msg)}</span></div>'
+    return f'<div class="empty-state"><span class="empty-icon">{_ico("empty")}</span><span>{_e(msg)}</span></div>'
 
 def _code_block(text: str, max_lines: int = 400) -> str:
     if not text.strip():
@@ -1079,6 +1166,7 @@ def _pipeline_timeline(scan_dir) -> str:
         (4, "URLs", "🔗"), (5, "Sort", "📂"), (6, "XSS", "💥"),
         (7, "Templates", "🧨"), (9, "Params", "⚙️"),
         (10, "JS", "🔑"), (11, "Tech", "🧩"), (13, "API", "⚡"),
+        (14, "Ports", "📡"), (16, "Posture", "🛡"), (17, "Intel", "eye"), (18, "ZAP", "crosshair"),
     ]
     stages = {}
     try:
@@ -1102,7 +1190,7 @@ def _pipeline_timeline(scan_dir) -> str:
             dur = "skip"
         elif status == "running":
             dur = dur or "live"
-        tl += (f'<div class="tl-step {cls}"><div class="tl-dot">{icon}</div>'
+        tl += (f'<div class="tl-step {cls}"><div class="tl-dot">{_ico(icon, 14)}</div>'
                f'<div class="tl-lbl">{_e(lbl)}</div>'
                f'<div class="tl-dur">{_e(dur)}</div></div>')
     tl += "</div>"
@@ -1116,120 +1204,174 @@ def _retest_btn(url: str) -> str:
             f'onclick="rxRetest(this)">Recheck</button>')
 
 
-def _priority_where(url: str, extra: str = "") -> str:
-    bits = []
-    if url:
-        bits.append(f'<span style="font-family:var(--mono);word-break:break-all">{_e(url)}</span>')
-    if extra:
-        bits.append(f'<span style="color:var(--muted)">{_e(extra)}</span>')
-    if not bits:
-        return '<span style="color:var(--muted)">see section</span>'
-    return " ".join(bits)
+_SEV_ORDER = ("critical", "high", "medium", "low", "info")
+_SEV_RANK = {sv: i for i, sv in enumerate(_SEV_ORDER)}
+_KIND_LABEL = {"template": "Template", "xss": "XSS", "redirect": "Open redirect",
+               "secret": "JS secret", "cors": "CORS", "takeover": "Takeover",
+               "bucket": "Cloud bucket", "zap": "ZAP", "intel": "Threat intel", "posture": "Posture"}
+# kind: (CWE, OWASP Top 10:2021, remediation). Posture and threat-intel
+# findings carry their own per-check values from reconx_posture / reconx_cti;
+# template findings use nuclei's classification when the template has one.
+_KIND_KB = {
+    "xss": ("CWE-79", "A03 Injection",
+            "Encode output for the context it lands in (HTML body, attribute, JavaScript, URL), validate "
+            "input on the server and add a Content-Security-Policy that blocks inline script."),
+    "redirect": ("CWE-601", "A01 Broken Access Control",
+                 "Redirect only to relative paths or to an allow-list of hosts; reject absolute and "
+                 "scheme-relative (//host) values in redirect parameters."),
+    "secret": ("CWE-798", "A07 Identification and Authentication Failures",
+               "Revoke and rotate the credential, remove it from client-side code and build history, and "
+               "move the call that needs it behind a server-side endpoint."),
+    "cors": ("CWE-942", "A05 Security Misconfiguration",
+             "Return Access-Control-Allow-Origin only for an explicit allow-list of trusted origins; never "
+             "reflect the request Origin together with Access-Control-Allow-Credentials: true."),
+    "takeover": ("CWE-284", "A05 Security Misconfiguration",
+                 "Delete the dangling DNS record or re-claim the resource at the provider before anyone "
+                 "else registers it."),
+    "bucket": ("CWE-732", "A01 Broken Access Control",
+               "Disable public listing and public read on the bucket, enable account-level public access "
+               "blocking and review what was exposed."),
+    "zap": ("", "", "Apply the fix in the ZAP solution text, then re-run the scan to confirm."),
+    "template": ("", "",
+                 "Apply the vendor fix or configuration change named in the template references, then "
+                 "re-run the template to confirm."),
+}
+_KIND_RANK = {k: i for i, k in enumerate(_KIND_LABEL)}
+# CWE -> OWASP Top 10:2021 for scanner findings that carry only a CWE (ZAP).
+_CWE_OWASP = {
+    "A01 Broken Access Control": (22, 23, 35, 59, 200, 201, 219, 264, 275, 276, 284, 285, 352, 359,
+                                  377, 402, 425, 441, 497, 538, 540, 548, 552, 566, 601, 639, 651,
+                                  668, 706, 862, 863, 913, 922, 1275),
+    "A02 Cryptographic Failures": (261, 296, 310, 319, 321, 322, 323, 324, 325, 326, 327, 328, 329,
+                                   330, 331, 335, 336, 337, 338, 340, 347, 523, 720, 757, 759, 760,
+                                   780, 818, 916),
+    "A03 Injection": (20, 74, 75, 77, 78, 79, 80, 83, 87, 88, 89, 90, 91, 93, 94, 95, 96, 97, 98, 99,
+                      113, 116, 138, 184, 470, 471, 564, 610, 643, 644, 652, 917),
+    "A04 Insecure Design": (73, 183, 209, 213, 235, 256, 257, 266, 269, 280, 311, 312, 313, 316, 419,
+                            430, 434, 444, 451, 472, 501, 522, 525, 539, 579, 598, 602, 642, 646,
+                            650, 653, 656, 657, 799, 807, 840, 841, 927, 1021, 1173),
+    "A05 Security Misconfiguration": (2, 11, 13, 15, 16, 260, 315, 520, 526, 537, 541, 547, 611, 614,
+                                      756, 776, 942, 1004, 1032, 1174),
+    "A06 Vulnerable and Outdated Components": (937, 1035, 1104),
+    "A07 Identification and Authentication Failures": (255, 259, 287, 288, 290, 294, 295, 297, 300,
+                                                       302, 304, 306, 307, 346, 384, 521, 613, 620,
+                                                       640, 798, 940, 1216),
+    "A08 Software and Data Integrity Failures": (345, 353, 426, 494, 502, 565, 784, 829, 830, 915),
+    "A09 Security Logging and Monitoring Failures": (117, 223, 532, 778),
+    "A10 Server-Side Request Forgery": (918,),
+}
+_CWE_TO_OWASP = {c: cat for cat, cwes in _CWE_OWASP.items() for c in cwes}
+_TRIAGE = (("open", "Open"), ("confirmed", "Confirmed"), ("false_positive", "False positive"),
+           ("accepted", "Risk accepted"), ("fixed", "Fixed"))
 
 
-def _priority_row(sev: str, title: str, url: str, section: str, extra: str = "") -> str:
-    return (
-        '<tr>'
-        f'<td style="padding:7px 10px">{_badge(sev.upper(), {"critical":"red","high":"red","medium":"orange","low":"yellow","info":"gray"}.get(sev,"gray"))}</td>'
-        f'<td style="padding:7px 10px;color:var(--text)">{_e(title)}</td>'
-        f'<td style="padding:7px 10px">{_priority_where(url, extra)}</td>'
-        f'<td style="padding:7px 10px">{_retest_btn(url)}</td>'
-        '</tr>')
+def _norm_sev(sev) -> str:
+    sev = str(sev or "").strip().lower()
+    return sev if sev in _SEV_RANK else "info"
 
 
-def _priority_group(icon: str, title: str, section: str, rows: list, cap: int = 8) -> str:
-    """One category block. The same finding copied onto every vhost stays one
-    row, and a long JS list cannot push XSS off the panel."""
-    if not rows:
-        return ""
-    shown, rest = rows[:cap], rows[cap:]
-    head = (
-        '<tr><td colspan="4" style="padding:12px 10px 4px">'
-        f'<a style="cursor:pointer;color:var(--text);font-weight:700;text-decoration:none" '
-        f'onclick="showSection(\'{section}\')">{icon} {_e(title)}</a>'
-        f'<span class="nav-cnt" style="margin-left:8px">{len(rows)}</span>'
-        '</td></tr>')
-    more = ""
-    if rest:
-        more = (
-            '<tr><td colspan="4" style="padding:2px 10px 8px;font-size:12px;color:var(--muted)">'
-            f'<a style="cursor:pointer;color:var(--accent2,#8ab4ff)" '
-            f'onclick="showSection(\'{section}\')">{len(rest):,} more in this section</a>'
-            '</td></tr>')
-    return head + "".join(shown) + more
+def _sev_chip(sev: str, label: str = "") -> str:
+    sev = _norm_sev(sev)
+    return f'<span class="sev sev-{sev}">{_e(label or sev.upper())}</span>'
 
 
-def _priority_panel(nuc, xss, oredir, js) -> str:
-    """Grouped short list. Each category is its own block, and a secret that
-    shows up in four copies of the same file is one row — not four."""
-    blocks = []
+def _collect_findings(nuc, xss, oredir, js, extra, posture=None, cti=None, zap=None) -> list:
+    """Every issue the scans produced, most severe first. The same finding
+    copied onto every vhost, or a secret found in four copies of one JS file,
+    is one record with a count — not many rows."""
+    out = []
 
-    nuc_rows = []
+    def add(sev, kind, section, title, url="", count="", details=(), poc="",
+            cwe="", owasp="", remediation=""):
+        kb = _KIND_KB.get(kind, ("", "", ""))
+        title = str(title or _KIND_LABEL[kind])
+        out.append({
+            "id": hashlib.sha1(f"{kind}|{title}|{url}".encode("utf-8", "replace")).hexdigest()[:12],
+            "sev": _norm_sev(sev), "kind": kind, "kind_label": _KIND_LABEL[kind],
+            "section": section, "title": title,
+            "url": str(url or ""), "count": count, "poc": str(poc or ""),
+            "cwe": str(cwe or kb[0]), "owasp": str(owasp or kb[1]),
+            "remediation": str(remediation or kb[2]),
+            "details": [[k, str(v)] for k, v in details if v not in (None, "", [], 0)],
+        })
+
+    def host_of(url):
+        try:
+            return (urlparse(url).hostname or "").lower()
+        except Exception:
+            return ""
+
+    # Templates (nuclei template + DAST pass)
     groups = {}
     for f in (nuc or {}).get("findings") or []:
-        sev = str(f.get("severity") or "info").lower()
-        key = (sev, f.get("template") or f.get("name") or "", f.get("source") or "template")
-        g = groups.setdefault(key, {"n": 0, "url": "", "name": f.get("name") or key[1]})
+        key = (_norm_sev(f.get("severity")), f.get("template") or f.get("name") or "",
+               f.get("source") or "template")
+        g = groups.setdefault(key, {"n": 0, "first": f, "url": ""})
         g["n"] += 1
         if not g["url"]:
             g["url"] = f.get("matched_at") or ""
-    for (sev, _tpl, src), g in sorted(groups.items(), key=lambda kv: ({"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}.get(kv[0][0], 9), kv[0][1])):
-        label = g["name"] or _tpl or "template"
-        if src == "dast":
-            label = f"{label} · DAST"
-        extra = f"{g['n']} URLs" if g["n"] > 1 else ""
-        nuc_rows.append(_priority_row(sev, label, g["url"], "nuclei", extra))
-    blocks.append(_priority_group("🧨", "Template findings", "nuclei", nuc_rows))
+    for (sev, tpl, src), g in groups.items():
+        f = g["first"]
+        title = f.get("name") or tpl or "template"
+        refs = [str(r) for r in (f.get("reference") or [])][:3]
+        add(sev, "template", "nuclei", f"{title} · DAST" if src == "dast" else title,
+            g["url"], f"{g['n']} URLs" if g["n"] > 1 else "",
+            [("Template", tpl), ("Source", "DAST / fuzzing" if src == "dast" else "Template scan"),
+             ("CVE", ", ".join(f.get("cve") or [])),
+             ("CVSS", f.get("cvss_score") or ""), ("Description", str(f.get("description") or "")[:700]),
+             ("References", "\n".join(refs))],
+            cwe=", ".join(str(c).upper() for c in (f.get("cwe") or [])),
+            remediation=str(f.get("remediation") or "")[:600])
 
+    # XSS — one record per (type, parameter, path)
     verified = {_DALFOX_TYPE_LABELS["V"], _DALFOX_TYPE_LABELS["RV"]}
     xss_g = {}
     for f in (xss or {}).get("findings") or []:
         url = f.get("url") or ""
-        param = f.get("param") or ""
-        typ = f.get("type") or "XSS"
         try:
             path = urlparse(url).path or "/"
-            host = (urlparse(url).hostname or "").lower()
         except Exception:
-            path, host = "/", ""
-        g = xss_g.setdefault((typ, param, path), {"url": url, "hosts": set(), "type": typ, "param": param, "path": path})
-        if host:
-            g["hosts"].add(host)
+            path = "/"
+        key = (f.get("type") or "XSS", f.get("param") or "", path)
+        g = xss_g.setdefault(key, {"first": f, "url": url, "hosts": set(), "n": 0})
+        g["n"] += 1
+        if host_of(url):
+            g["hosts"].add(host_of(url))
         if not g["url"]:
             g["url"] = url
-    xss_rows = []
-    for g in sorted(xss_g.values(), key=lambda x: (0 if x["type"] in verified else 1, x["path"], x["param"])):
-        sev = "high" if g["type"] in verified else "medium"
-        title = g["type"] or "XSS"
-        if g["param"]:
-            title = f"{title} · {g['param']}"
-        if g["path"] and g["path"] != "/":
-            title = f"{title} · {g['path']}"
-        n_hosts = len(g["hosts"])
-        extra = f"{n_hosts} hosts" if n_hosts > 1 else ""
-        xss_rows.append(_priority_row(sev, title, g["url"], "xss", extra))
-    blocks.append(_priority_group("💥", "XSS", "xss", xss_rows))
+    for (typ, param, path), g in xss_g.items():
+        f = g["first"]
+        title = typ
+        if param:
+            title += f" · {param}"
+        if path and path != "/":
+            title += f" · {path}"
+        add("high" if typ in verified else "medium", "xss", "xss", title, g["url"],
+            f"{len(g['hosts'])} hosts" if len(g["hosts"]) > 1 else "",
+            [("Type", typ), ("Parameter", param), ("Payload", f.get("payload")),
+             ("Evidence", str(f.get("evidence") or "")[:400]),
+             ("Payload hits", g["n"] if g["n"] > 1 else "")],
+            poc=g["url"], cwe=str(f.get("cwe") or "").upper())
 
+    # Open redirect — one record per parameter
     redir_g = {}
     for f in (oredir or {}).get("findings") or []:
         url = f.get("test_url") or f.get("url") or ""
-        param = f.get("param") or "redirect"
-        try:
-            host = (urlparse(url).hostname or "").lower()
-        except Exception:
-            host = ""
-        g = redir_g.setdefault(param, {"url": url, "hosts": set(), "param": param})
-        if host:
-            g["hosts"].add(host)
+        g = redir_g.setdefault(f.get("param") or "redirect", {"first": f, "url": url, "hosts": set()})
+        if host_of(url):
+            g["hosts"].add(host_of(url))
         if not g["url"]:
             g["url"] = url
-    redir_rows = []
-    for g in redir_g.values():
-        n_hosts = len(g["hosts"])
-        extra = f"{n_hosts} hosts" if n_hosts > 1 else ""
-        redir_rows.append(_priority_row("medium", g["param"], g["url"], "openredirect", extra))
-    blocks.append(_priority_group("↪️", "Open redirect", "openredirect", redir_rows))
+    for param, g in redir_g.items():
+        f = g["first"]
+        add("medium", "redirect", "openredirect", f"Open redirect · {param}", g["url"],
+            f"{len(g['hosts'])} hosts" if len(g["hosts"]) > 1 else "",
+            [("Parameter", param), ("Payload", f.get("payload")),
+             ("Redirects to", f.get("location")), ("HTTP status", f.get("status")),
+             ("Original URL", f.get("url"))],
+            poc=g["url"])
 
+    # JS secrets graded REAL or UNKNOWN
     secret_g = {}
     for d in (js or {}).get("detail") or []:
         if not isinstance(d, dict) or d.get("type") != "secret":
@@ -1238,39 +1380,181 @@ def _priority_panel(nuc, xss, oredir, js) -> str:
             continue
         value = str(d.get("value") or "")
         reason = str(d.get("verdict_reason") or d.get("name") or d.get("rule") or d.get("verdict") or "secret")
-        g = secret_g.setdefault(value or reason, {
-            "verdict": d.get("verdict") or "",
-            "reason": reason,
-            "files": set(),
-        })
-        src = str(d.get("source_js") or "")
-        if src:
-            g["files"].add(src)
-    js_rows = []
-    ordered = sorted(secret_g.values(), key=lambda x: (0 if x["verdict"] == "REAL" else 1, x["reason"]))
-    for g in ordered:
-        sev = "high" if g["verdict"] == "REAL" else "low"
+        g = secret_g.setdefault(value or reason, {"verdict": d.get("verdict") or "", "reason": reason,
+                                                  "value": value, "rule": d.get("name") or d.get("rule") or "",
+                                                  "files": set()})
+        if d.get("source_js"):
+            g["files"].add(str(d["source_js"]))
+    for g in secret_g.values():
         files = sorted(g["files"])
-        where = files[0] if len(files) == 1 else ""
-        extra = f"{len(files)} files" if len(files) > 1 else ""
-        js_rows.append(_priority_row(sev, g["reason"], where, "js", extra))
-    blocks.append(_priority_group("🔑", "JS secrets", "js", js_rows, cap=12))
+        # UNKNOWN means "nothing identified it": worth a look, not a risk rating.
+        add("high" if g["verdict"] == "REAL" else "info", "secret", "js", g["reason"],
+            files[0] if len(files) == 1 else "", f"{len(files)} files" if len(files) > 1 else "",
+            [("Verdict", g["verdict"]), ("Rule", g["rule"]), ("Value", g["value"][:160]),
+             ("Files", "\n".join(files[:6]) + (f"\n+{len(files) - 6} more" if len(files) > 6 else ""))])
 
-    blocks = [b for b in blocks if b]
-    if not blocks:
+    # Stage 12 — CORS / takeover / public buckets
+    extra = extra or {}
+    for r in extra.get("cors") or []:
+        if r.get("vulnerable"):
+            add("medium", "cors", "extra", r.get("detail") or "CORS misconfiguration", r.get("url"), "",
+                [("Detail", r.get("detail")), ("Access-Control-Allow-Origin", r.get("acao")),
+                 ("Access-Control-Allow-Credentials", r.get("acac"))])
+    for r in extra.get("takeover") or []:
+        if r.get("vulnerable"):
+            add("high", "takeover", "extra", f"Subdomain takeover · {r.get('service') or 'unknown service'}",
+                r.get("host"), "",
+                [("Service", r.get("service")), ("CNAME", r.get("cname")), ("Detail", r.get("detail"))])
+    for r in extra.get("buckets") or []:
+        if r.get("public_listing"):
+            add("high", "bucket", "extra", f"Public bucket · {r.get('provider') or 'cloud'}", r.get("url"), "",
+                [("Provider", r.get("provider")), ("Status", r.get("status")), ("Detail", r.get("detail"))])
+
+    # Stage 18 — ZAP alert groups, one record per (rule, parameter).
+    for a in (zap or {}).get("alerts") or []:
+        inst = a.get("instances") or [{}]
+        first = inst[0]
+        try:
+            p = urlparse(first.get("uri") or "")
+            where = f"{p.scheme}://{p.netloc}{p.path}" if p.netloc else ""
+        except ValueError:
+            where = ""
+        cwe = a.get("cwe") if isinstance(a.get("cwe"), int) and a.get("cwe") > 0 else 0
+        n = int(a.get("count") or len(inst))
+        add(a.get("severity"), "zap", "zap",
+            f"{a.get('name')} · {a.get('param')}" if a.get("param") else a.get("name"),
+            where, f"{n} instances" if n > 1 else "",
+            [("ZAP rule", a.get("plugin_id")), ("Confidence", a.get("confidence")),
+             ("Request", f"{first.get('method') or 'GET'} {first.get('uri') or ''}"),
+             ("Attack", first.get("attack")), ("Evidence", str(first.get("evidence") or "")[:400]),
+             ("Description", str(a.get("description") or "")[:900]),
+             ("Instances", "\n".join(f"{i.get('method') or 'GET'} {i.get('uri')}" for i in inst[:15])),
+             ("Other info", str(a.get("other") or "")[:500]),
+             ("References", str(a.get("reference") or "")[:500])],
+            poc=first.get("uri") if first.get("attack") and (first.get("method") or "GET") == "GET" else "",
+            cwe=f"CWE-{cwe}" if cwe else "", owasp=_CWE_TO_OWASP.get(cwe, ""),
+            remediation=str(a.get("solution") or "")[:900])
+
+    # Stage 16 / 17 — already grouped by check id, one record per weakness.
+    for kind, section, data in (("posture", "posture", posture), ("intel", "cti", cti)):
+        for g in (data or {}).get("issues") or []:
+            targets = list(g.get("targets") or [])
+            add(g.get("severity"), kind, section, g.get("title"),
+                targets[0] if len(targets) == 1 else "",
+                f"{len(targets)} targets" if len(targets) > 1 else "",
+                [("Check", g.get("id")),
+                 ("Targets", "\n".join(targets[:25]) + (f"\n+{len(targets) - 25} more" if len(targets) > 25 else "")),
+                 ("Evidence", "\n".join(g.get("evidence") or []))],
+                cwe=g.get("cwe"), owasp=g.get("owasp"), remediation=g.get("remediation"))
+
+    out.sort(key=lambda f: (_SEV_RANK[f["sev"]], _KIND_RANK[f["kind"]], f["title"].lower()))
+    return out
+
+
+def _finding_rows(findings: list, start: int = 0) -> str:
+    rows = []
+    for i, f in enumerate(findings, start):
+        where = f["url"] or "—"
+        count = f'<span class="f-count">{_e(f["count"])}</span>' if f["count"] else ""
+        rows.append(
+            f'<tr data-fi="{i}" data-sev="{f["sev"]}" data-kind="{f["kind"]}" tabindex="0" '
+            f'onclick="fdOpen({i})" onkeydown="if(event.key===\'Enter\')fdOpen({i})">'
+            f'<td>{_sev_chip(f["sev"])}</td>'
+            f'<td><div class="f-title">{_e(f["title"])}</div><div class="f-kind">{_e(f["kind_label"])}</div>'
+            f'<div class="f-where f-where-m">{_e(where)}</div></td>'
+            f'<td><div class="f-where" title="{_e(f["url"])}">{_e(where)}</div>{count}</td>'
+            f'<td><span class="tri tri-open" data-tri="{_e(f["id"])}">Open</span></td>'
+            '</tr>')
+    return "".join(rows)
+
+
+def _priority_panel(findings: list, cap: int = 8) -> str:
+    """Dashboard short list: the most severe rated findings, one click from
+    detail. Informational records stay in the Findings list."""
+    rated = [f for f in findings if f["sev"] != "info"]
+    if not rated:
         return ""
-    n_findings = len(nuc_rows) + len(xss_rows) + len(redir_rows) + len(js_rows)
+    more = ""
+    if len(rated) > cap:
+        more = (f'<div class="panel-foot"><a onclick="showSection(\'findings\')">'
+                f'View all {len(findings):,} findings →</a></div>')
     return (
-        '<div class="panel" style="margin-bottom:16px">'
-        '<div class="panel-header"><span class="panel-icon">🎯</span>'
-        f'<h3>Look here first</h3><span style="margin-left:auto;color:var(--muted);font-size:12px">'
-        f'{n_findings:,}</span></div>'
-        '<div style="overflow:auto"><table style="width:100%;border-collapse:collapse;font-size:12px">'
-        '<thead><tr style="text-align:left;color:var(--muted)">'
-        '<th style="padding:7px 10px">Severity</th>'
-        '<th style="padding:7px 10px">Finding</th><th style="padding:7px 10px">Where</th>'
-        '<th style="padding:7px 10px"></th></tr></thead>'
-        f'<tbody>{"".join(blocks)}</tbody></table></div></div>')
+        '<div class="panel panel-flush" style="margin-bottom:16px">'
+        f'<div class="panel-header"><h3>Look here first</h3>'
+        f'<span class="panel-meta">{min(cap, len(rated))} of {len(rated):,} rated</span></div>'
+        '<div class="ftable-wrap"><table class="ftable"><thead><tr><th style="width:110px">Severity</th>'
+        '<th>Finding</th><th>Where</th><th style="width:130px">Status</th></tr></thead>'
+        f'<tbody>{_finding_rows(rated[:cap])}</tbody></table></div>{more}</div>')
+
+
+def _risk_strip(findings: list, tech_high_n: int = 0) -> str:
+    counts = {sv: 0 for sv in _SEV_ORDER}
+    for f in findings:
+        counts[f["sev"]] += 1
+    level = next((sv for sv in _SEV_ORDER[:4] if counts[sv]), "none")
+    total = len(findings)
+    segs = "".join(
+        f'<span class="fill-{sv}" style="width:{counts[sv] / total * 100:.2f}%" '
+        f'title="{counts[sv]} {sv}"></span>'
+        for sv in _SEV_ORDER if counts[sv]) if total else ""
+    legend = "".join(
+        f'<button type="button" class="rs-item{" zero" if not counts[sv] else ""}" '
+        f'{"disabled" if not counts[sv] else ""} onclick="fdShow(\'{sv}\')">'
+        f'<i class="fill-{sv}"></i>{sv.capitalize()} <b>{counts[sv]}</b></button>'
+        for sv in _SEV_ORDER)
+    if total:
+        sub = f"Highest severity across {total:,} finding{'s' if total != 1 else ''}"
+    else:
+        sub = "No findings yet — URLs, hosts and technology are not findings"
+    note = (f'<div class="rs-note">Tech priority lists {tech_high_n} host(s) to look at — '
+            f'not counted as findings.</div>' if tech_high_n else "")
+    return (
+        f'<div class="panel risk-strip lvl-{level}">'
+        f'<div><div class="rs-k">Overall risk</div><div class="rs-v">{level.upper()}</div>'
+        f'<div class="rs-sub">{_e(sub)}</div></div>'
+        f'<div><div class="rs-bar">{segs}</div><div class="rs-legend">{legend}</div>{note}</div>'
+        '</div>')
+
+
+def _section_findings(findings: list) -> str:
+    counts = {sv: 0 for sv in _SEV_ORDER}
+    kinds = {}
+    for f in findings:
+        counts[f["sev"]] += 1
+        kinds[f["kind"]] = kinds.get(f["kind"], 0) + 1
+    if findings:
+        sev_chips = '<button type="button" class="fchip on" data-fsev="all" onclick="fdChip(this)">All <b>' \
+                    f'{len(findings):,}</b></button>' + "".join(
+            f'<button type="button" class="fchip" data-fsev="{sv}" onclick="fdChip(this)"'
+            f'{" disabled" if not counts[sv] else ""}>{sv.capitalize()} <b>{counts[sv]}</b></button>'
+            for sv in _SEV_ORDER)
+        kind_opts = '<option value="all">All types</option>' + "".join(
+            f'<option value="{k}">{_e(_KIND_LABEL[k])} ({n})</option>'
+            for k, n in sorted(kinds.items(), key=lambda kv: _KIND_RANK[kv[0]]))
+        body = (
+            f'<div class="fbar">{sev_chips}<span class="fbar-sep"></span>'
+            f'<select class="fsel" id="fd-kind" onchange="fdFilter()">{kind_opts}</select>'
+            '<select class="fsel" id="fd-status" onchange="fdFilter()"><option value="all">All statuses</option>'
+            + "".join(f'<option value="{k}">{v}</option>' for k, v in _TRIAGE)
+            + '<option value="!false_positive">Hide false positives</option></select>'
+            '<input class="vs-search" id="fd-q" placeholder="Filter findings…" oninput="fdFilter()">'
+            '<span class="fbar-sep"></span><button type="button" class="btn-sm" onclick="fxExport(\'csv\')">CSV</button>'
+            '<button type="button" class="btn-sm" onclick="fxExport(\'json\')">JSON</button>'
+            '<button type="button" class="btn-sm" onclick="fxExport(\'md\')">Markdown</button></div>'
+            '<div class="panel panel-flush"><div class="ftable-wrap"><table class="ftable">'
+            '<thead><tr><th style="width:110px">Severity</th><th>Finding</th><th>Where</th>'
+            '<th style="width:130px">Status</th></tr></thead>'
+            f'<tbody id="fd-body">{_finding_rows(findings)}</tbody></table>'
+            '<div class="fd-none" id="fd-none" hidden>No finding matches this filter.</div></div></div>')
+    else:
+        body = _empty("No findings yet. Run the scans in the Scan Center, then reload this report.")
+    return (
+        '<div id="s-findings" class="section">'
+        '<div class="sec-hdr"><div class="sec-hdr-inner"><div><h2>Findings</h2>'
+        '<p class="sec-sub">Every issue from the scans, posture checks and threat intelligence in one '
+        'list. Select a row for detail, remediation and triage; status and notes stay in this browser '
+        'and go into the exports.</p></div></div></div>'
+        f'{body}</div>')
 
 
 def _coverage_note(smry) -> str:
@@ -1282,6 +1566,11 @@ def _coverage_note(smry) -> str:
     dropped = int(targets.get("shape_deduped") or 0)
     if dropped:
         bits.append(f"{dropped:,} URLs collapsed as the same shape (?id=1 and ?id=2)")
+    for key, what in (("stage2", "Subdomain discovery"), ("stage4", "URL discovery")):
+        stopped = (stages.get(key) or {}).get("skipped_tools") or []
+        if stopped:
+            bits.append(f"{what}: {', '.join(map(str, stopped))} stopped with Ctrl+C — "
+                        f"what it would have found is missing")
     inc = int((stages.get("stage6") or {}).get("targets_incomplete") or 0)
     if inc:
         bits.append(f"{inc:,} XSS URLs did not finish — they are not clean")
@@ -1293,8 +1582,9 @@ def _coverage_note(smry) -> str:
 
 def _section_overview(target, ts, recon, subs, alive, urls, smry_json,
                       nuc=None, xss=None, js=None, tech=None, extra=None,
-                      scan_dir=None, oredir=None):
+                      scan_dir=None, oredir=None, findings=None):
     nuc = nuc or {}; xss = xss or {}; tech = tech or []; extra = extra or {}
+    findings = findings or []
     # One host is often stored twice (http and https). Technology priority is
     # a queue of places to look, not a confirmed issue.
     tech_high_hosts = set()
@@ -1318,51 +1608,39 @@ def _section_overview(target, ts, recon, subs, alive, urls, smry_json,
     sens_n  = len(urls.get("sensitive", []))
     refl_n  = len(urls.get("reflection", []))
     src_n   = sum(1 for k in _URL_SOURCE_KEYS if urls.get(k))
+    def _metric(val, label, sid):
+        zero = " zero" if not val else ""
+        return (f'<div class="metric{zero}" role="button" tabindex="0" '
+                f'onclick="showSection(\'{sid}\')"><div class="metric-v">{val:,}</div>'
+                f'<div class="metric-l">{_e(label)}</div></div>')
+
+    metrics = [
+        _metric(sc_n, "Subdomains", "subdomains"),
+        _metric(alive_n, "Alive hosts", "alive"),
+        _metric(url_n, "URLs", "urls"),
+    ]
     if live_n and url_n and live_n != url_n:
-        tail_stat = _stat(live_n, "Live URLs", "gray", "📡")
-    else:
-        tail_stat = _stat(src_n, "URL Sources", "gray", "📡")
-
-    stats_html = "".join([
-        _stat(sc_n,    "Subdomains",   "green",  "🌐"),
-        _stat(alive_n, "Alive Hosts",  "blue",   "💻"),
-        _stat(url_n,   "Total URLs",   "purple", "🔗"),
-        _stat(par_n,   "Param URLs",   "orange", "⚙️"),
-        _stat(refl_n,  "Reflection",   "yellow", "🪞"),
-        _stat(sens_n,  "Sensitive",    "red",    "⚠️"),
-        _stat(len(urls.get("api",[])),   "API Endpoints", "cyan",   "⚡"),
-        _stat(len(urls.get("admin",[])), "Admin/Login",   "red",    "🔑"),
-        tail_stat,
-    ])
-
-    extra_stats = []
-    if nuc and nuc.get("findings"):
-        extra_stats.append(_stat(len(nuc["findings"]), "Template Findings", "red", "🧨"))
-    if xss and xss.get("findings"):
-        extra_stats.append(_stat(len(xss["findings"]), "XSS Findings", "orange", "💥"))
-    if js and js.get("secrets"):
-        extra_stats.append(_stat(len(js["secrets"]), "JS Secrets", "purple", "🔑"))
-    if tech_high_n:
-        extra_stats.append(_stat(tech_high_n, "Tech Priority", "gray", "⚙️"))
-    if extra:
-        _extra_n = (sum(1 for r in extra.get("cors", []) if r.get("vulnerable")) +
-                    sum(1 for r in extra.get("takeover", []) if r.get("vulnerable")) +
-                    sum(1 for r in extra.get("buckets", []) if r.get("public_listing")))
-        if _extra_n:
-            extra_stats.append(_stat(_extra_n, "CORS/Takeover/Bucket", "red", "🛡️"))
-    if extra_stats:
-        stats_html += "".join(extra_stats)
+        metrics.append(_metric(live_n, "Live URLs", "urls"))
+    metrics += [
+        _metric(par_n, "Param URLs", "params"),
+        _metric(refl_n, "Reflection", "categorised"),
+        _metric(sens_n, "Sensitive", "categorised"),
+        _metric(len(urls.get("api", [])), "API endpoints", "api"),
+        _metric(len(urls.get("admin", [])) + len(urls.get("login", [])), "Admin / login", "categorised"),
+        _metric(tech_high_n, "High-risk tech", "tech"),
+    ]
+    metric_html = f'<div class="metric-strip">{"".join(metrics)}</div>'
 
     probe = recon.get("probe", {})
     waf_list = smry_json.get("waf_fingerprint") or probe.get("waf_fingerprint") or []
     if waf_list:
         waf_badges = " ".join(_badge(w.upper(), "orange") for w in waf_list)
-        waf_html = (f'<div class="panel" style="margin-top:14px"><div class="panel-header">'
-                    f'<span class="panel-icon">🛡️</span><h3>WAF / CDN Detected</h3></div>'
+        waf_html = (f'<div class="panel"><div class="panel-header">'
+                    f'<h3>WAF / CDN detected</h3></div>'
                     f'<div style="margin-top:10px;display:flex;flex-wrap:wrap;gap:6px">{waf_badges}</div></div>')
     else:
-        waf_html = (f'<div class="panel" style="margin-top:14px"><div class="panel-header">'
-                    f'<span class="panel-icon">🛡️</span><h3>WAF / CDN</h3></div>'
+        waf_html = (f'<div class="panel"><div class="panel-header">'
+                    f'<h3>WAF / CDN</h3></div>'
                     f'<div style="color:var(--muted);font-size:13px;margin-top:8px;display:flex;align-items:center;gap:8px">'
                     f'<span style="width:8px;height:8px;border-radius:50%;background:#067647;display:inline-block"></span>'
                     f'No WAF detected</div></div>')
@@ -1377,9 +1655,10 @@ def _section_overview(target, ts, recon, subs, alive, urls, smry_json,
     adapt_html  = ""
     if br > 0.05:
         pct = f"{br*100:.1f}%"
-        col = "red" if br > 0.3 else "orange" if br > 0.1 else "yellow"
+        col = "orange" if br > 0.3 else "blue"
         adapt_html = (f'<div class="info-banner info-{col}" style="margin-bottom:16px">'
-                      f'<span>⚡ Block ratio: <strong>{pct}</strong> · Rate multiplier: <strong>{am:.2f}x</strong></span>'
+                      f'<span>Scan conditions: <strong>{pct}</strong> of host probes answered 403/429 '
+                      f'(WAF or rate limiting) &middot; request-rate multiplier <strong>{am:.2f}x</strong></span>'
                       f'</div>')
 
     # v8.9: checkpoint/resume + scan-delta banners.
@@ -1391,14 +1670,12 @@ def _section_overview(target, ts, recon, subs, alive, urls, smry_json,
     # Default True so reports from older scans (no "resume" block) stay green.
     incomplete  = not bool(resume_meta.get("completed", True))
     done_stages = list(resume_meta.get("completed_stages") or [])
-    state_badge = (_badge("STOPPED EARLY", "orange") if incomplete
-                   else _badge("SCAN COMPLETE", "green"))
     resume_html = ""
     if incomplete:
         reason = _e(str(resume_meta.get("interrupt_reason") or "interrupted"))
         done_txt = ", ".join(str(s) for s in done_stages) if done_stages else "none"
         resume_html = (f'<div class="info-banner info-orange" style="margin-bottom:16px">'
-                       f'<span>⏸ This scan did not finish every stage '
+                       f'<span>This scan did not finish every stage '
                        f'(<strong>{reason}</strong>) — stages fully completed: '
                        f'<strong>{_e(done_txt)}</strong>. Anything missing below may simply '
                        f'not have been scanned yet; resume with '
@@ -1426,7 +1703,7 @@ def _section_overview(target, ts, recon, subs, alive, urls, smry_json,
                 break
         if bits:
             diff_html = (f'<div class="info-banner info-blue" style="margin-bottom:16px">'
-                         f'<span>📈 Delta vs previous scan{base}: '
+                         f'<span>{_ico("chart", 14)} Delta vs previous scan{base}: '
                          + " &nbsp;·&nbsp; ".join(bits) + '</span></div>')
 
     tl = _pipeline_timeline(scan_dir) if scan_dir else ""
@@ -1453,7 +1730,7 @@ def _section_overview(target, ts, recon, subs, alive, urls, smry_json,
         col = cat_colors.get(k, "#60a5fa")
         ico = cat_icons.get(k, "")
         cat_bars += (f'<div style="display:flex;align-items:center;gap:10px;margin-bottom:8px">'
-                     f'<div style="width:90px;font-size:12px;color:var(--muted);text-align:right;display:flex;align-items:center;justify-content:flex-end;gap:4px">{ico} {_e(k)}</div>'
+                     f'<div style="width:90px;font-size:12px;color:var(--muted);text-align:right;display:flex;align-items:center;justify-content:flex-end;gap:4px">{_ico(ico, 13)} {_e(k)}</div>'
                      f'<div style="flex:1;background:var(--surface3);border-radius:4px;height:14px;overflow:hidden">'
                      f'<div style="width:{pct}%;background:{col};height:100%;border-radius:4px;opacity:.85"></div></div>'
                      f'<div style="width:52px;font-size:12px;font-family:var(--mono);color:var(--text-dim);text-align:right">{v:,}</div>'
@@ -1480,115 +1757,33 @@ def _section_overview(target, ts, recon, subs, alive, urls, smry_json,
             adapt_tl += f'<div style="font-size:11px;color:var(--muted);padding:4px 12px">+{len(adapt_events)-8} more</div>'
         adapt_tl += "</div>"
 
-    # ── v6.13+: Executive risk summary — Nuclei + XSS + Extra-checks + Tech ─────
-    sev = nuc.get("severity_counts", {}) if nuc else {}
-    crit_n = int(sev.get("critical", 0)); high_n = int(sev.get("high", 0))
-    med_n = int(sev.get("medium", 0)); low_n = int(sev.get("low", 0))
-    # v8.6-fix: the score used the RAW dalfox finding count for XSS — one
-    # reflected search box that echoes 20 payloads counted as 20 * 5 = 100,
-    # which alone pushed a Medium-at-most site to "410 CRITICAL". Score the
-    # XSS surface by verified findings (heavy) + unique unconfirmed injection
-    # points (light).
-    _xf = xss.get("findings", []) if xss else []
-    _verified_labels = {_DALFOX_TYPE_LABELS["V"], _DALFOX_TYPE_LABELS["RV"]}
-    xss_n = len(_xf)
-    _verified_keys, _reflected_keys = set(), set()
-    for f in _xf:
-        try:
-            pp = urlparse(f.get("url") or "")
-            key = (pp.netloc, pp.path, f.get("param") or "")
-        except Exception:
-            key = ("", "", f.get("param") or "")
-        if f.get("type") in _verified_labels:
-            _verified_keys.add(key)
-        else:
-            _reflected_keys.add(key)
-    _reflected_keys -= _verified_keys
-    xss_verified_points = len(_verified_keys) or (1 if any(f.get("type") in _verified_labels for f in _xf) else 0)
-    xss_reflected_points = len(_reflected_keys)
-    cors_n = sum(1 for r in extra.get("cors", []) if r.get("vulnerable"))
-    take_n = sum(1 for r in extra.get("takeover", []) if r.get("vulnerable"))
-    bucket_n = sum(1 for r in extra.get("buckets", []) if r.get("public_listing"))
-    extra_vuln_n = cors_n + take_n + bucket_n
-    oredir_n = len((oredir or {}).get("findings") or [])
-    # Label is the highest finding class. The number never promotes a class:
-    # two verified XSS findings used to score 40 and the gauge said CRITICAL.
-    # Recon (URLs, hosts, technology) adds nothing. Critical is RCE / SQLi
-    # class templates only. XSS stays high, open redirect and CORS stay medium.
-    risk_score = (crit_n * 12
-                  + (high_n + xss_verified_points + take_n + bucket_n) * 6
-                  + (med_n + xss_reflected_points + oredir_n + cors_n) * 3
-                  + low_n)
-    if crit_n:
-        risk_lvl, risk_cls = "CRITICAL", "risk-critical"
-    elif high_n or xss_verified_points or take_n or bucket_n:
-        risk_lvl, risk_cls = "HIGH", "risk-high"
-    elif med_n or xss_reflected_points or oredir_n or cors_n:
-        risk_lvl, risk_cls = "MEDIUM", "risk-medium"
-    elif low_n:
-        risk_lvl, risk_cls = "LOW", "risk-low"
-    else:
-        risk_lvl, risk_cls = "NONE", "risk-none"
-    # v8.1: dairesel risk göstergesi — .risk-gauge/.risk-gauge-circle CSS'i daha
-    # önce tanımlıydı ama hiç kullanılmıyordu. risk_score'u bir SVG halkaya
-    # çeviriyoruz (60+ skor = halka tam dolu kabul edilir).
-    _RING_R = 30.0
-    _RING_C = 2 * 3.14159265 * _RING_R
-    gauge_pct = max(0.0, min(1.0, risk_score / 60.0)) if risk_score > 0 else 0.0
-    gauge_offset = _RING_C * (1 - gauge_pct)
-    risk_gauge_svg = f'''<svg width="72" height="72" viewBox="0 0 72 72">
-    <circle class="risk-ring-track" cx="36" cy="36" r="{_RING_R}" fill="none" stroke-width="8"/>
-    <circle class="risk-ring" cx="36" cy="36" r="{_RING_R}" fill="none" stroke-width="8"
-            stroke-linecap="round" stroke-dasharray="{_RING_C:.2f}" stroke-dashoffset="{gauge_offset:.2f}"/>
-  </svg>'''
-    exec_html = f'''<div class="panel risk-panel {risk_cls}">
-  <div class="risk-gauge" style="background:transparent;border:none;padding:0;margin-bottom:0">
-    <div class="risk-gauge-circle">
-      {risk_gauge_svg}
-      <div class="risk-score-num">{risk_score}</div>
-    </div>
-    <div class="risk-gauge-label">
-      <strong>{_e(risk_lvl)}</strong>
-      <span class="risk-pct">&nbsp;&middot; risk score {risk_score} / 60+</span>
-      <div style="font-size:12px;color:var(--muted);margin-top:4px">
-        {('No Scan Center findings yet. URLs, hosts, and technology do not change this score.<br>' if risk_lvl == 'NONE' else '')}
-        Templates: {crit_n} critical &middot; {high_n} high &middot; {med_n} medium &middot; {low_n} low &nbsp;|&nbsp;
-        XSS: {xss_n} &nbsp;|&nbsp; CORS/Takeover/Bucket: {extra_vuln_n} &nbsp;|&nbsp;
-        Open redirect: {oredir_n}
-        {f' &nbsp;|&nbsp; Tech priority: {tech_high_n} host(s) — not a finding' if tech_high_n else ''}
-      </div>
-    </div>
-  </div>
-</div>'''
-
     return f'''
 <div id="s-overview" class="section active">
   <div class="sec-hdr">
     <div class="sec-hdr-inner">
       <div>
         <h2>Dashboard</h2>
-        <p class="sec-sub">Target: <code class="target-code">{_e(target)}</code> &nbsp;·&nbsp; {_e(ts)}</p>
+        <p class="sec-sub">{sc_n:,} subdomains &middot; {alive_n:,} alive hosts &middot; {url_n:,} URLs collected</p>
       </div>
-      <div class="sec-hdr-badge">{state_badge}</div>
     </div>
   </div>
-  {exec_html}
+  {_risk_strip(findings, tech_high_n)}
   {resume_html}
   {diff_html}
   {adapt_html}
   {_coverage_note(smry_json)}
-  {_priority_panel(nuc, xss, oredir, js)}
-  <div class="stat-grid">{stats_html}</div>
+  {_priority_panel(findings)}
+  {metric_html}
 
-  <div class="panel panel-pipeline" style="margin-top:20px">
-    <div class="panel-header"><span class="panel-icon">🚀</span><h3>Pipeline Status</h3></div>
+  <div class="panel panel-pipeline" style="margin-top:16px">
+    <div class="panel-header"><h3>Pipeline</h3></div>
     {tl}
   </div>
 
-  <div class="two-col" style="margin-top:14px">
+  <div class="two-col" style="margin-top:16px">
     <div class="panel">
-      <div class="panel-header"><span class="panel-icon">📊</span><h3>URL Categories</h3></div>
-      <div style="margin-top:14px">{cat_bars if cat_bars else "<div style='color:var(--muted);font-size:13px'>No categorised URLs yet</div>"}</div>
+      <div class="panel-header"><h3>URL categories</h3></div>
+      <div style="margin-top:6px">{cat_bars if cat_bars else "<div style='color:var(--muted);font-size:13px'>No categorised URLs yet</div>"}</div>
     </div>
     <div>
       {waf_html}
@@ -1890,7 +2085,7 @@ def _section_categorised(urls):
         badge = _badge(f"{cnt:,}", color)
         content = (f'<div class="cat-desc">{_e(desc)}</div>'
                    f'{_vscroll(data, f"vs-cat-{key}")}')
-        all_tab_items.append((key, f"{label} {badge}", content))
+        all_tab_items.append((key, f"{_ico_label(label)} {badge}", content))
 
     has_vuln = any(len(urls.get(k, [])) > 0 for k, *_ in vuln_cats)
     if has_vuln:
@@ -1902,9 +2097,9 @@ def _section_categorised(urls):
         if cnt == 0: continue
         badge = _badge(f"{cnt:,}", color)
         content = (f'<div class="cat-desc" style="border-left-color:{"#ef4444" if color=="red" else "#fb923c" if color=="orange" else "#6b7280"}">'
-                   f'⚠️ {_e(desc)}</div>'
+                   f'{_ico("alert", 13)} {_e(desc)}</div>'
                    f'{_vscroll(data, f"vs-cat-{key}")}')
-        all_tab_items.append((key, f"{label} {badge}", content))
+        all_tab_items.append((key, f"{_ico_label(label)} {badge}", content))
 
     tab_row_items = []; pane_items = []; first_active = True
     for tid, label, content in all_tab_items:
@@ -1944,16 +2139,16 @@ def _section_params(urls):
                  "exec","action","view","mode","page","id","file","path","token","key"}
     rows = sorted(
         [[k, str(len(v)),
-          "🔴 High"   if k.lower() in high_risk else
-          "🟡 Medium" if any(w in k.lower() for w in ["search","filter","cat","type","sort"]) else
-          "⚪ Low",
+          "High"   if k.lower() in high_risk else
+          "Medium" if any(w in k.lower() for w in ["search","filter","cat","type","sort"]) else
+          "Low",
           v[0][:100]]
          for k, v in params_map.items()],
         key=lambda r: -int(r[1])
     )
     note = ('<p style="color:var(--muted);font-size:12px;margin-bottom:16px;padding:8px 12px;'
             'background:var(--surface2);border-radius:6px;border-left:3px solid var(--border)">'
-            '🔴 High = common injection target &nbsp;·&nbsp; 🟡 Medium = filter/search params &nbsp;·&nbsp; ⚪ Low = general params</p>')
+            f'{_sev_chip("high", "High")} common injection target &nbsp;·&nbsp; {_sev_chip("medium", "Medium")} filter/search params &nbsp;·&nbsp; {_sev_chip("low", "Low")} general params</p>')
     return (f'<div id="s-params" class="section">'
             f'<div class="sec-hdr"><div class="sec-hdr-inner"><div>'
             f'<h2>Parameters</h2>'
@@ -2158,10 +2353,10 @@ def _section_threatmap(target: str, subs: dict, alive: list, vuln_map: dict = No
     <span class="tm-leg-item">node size = risk · ⛉ = WAF</span>
   </div>
   <div class="tm-toolbar">
-    <button class="btn-sm" onclick="tmResetZoom()">⊙ Reset</button>
-    <button class="btn-sm" onclick="tmToggleLabels()">🏷 Labels</button>
-    <button class="btn-sm" onclick="tmFilterAlive()">💚 Alive only</button>
-    <button class="btn-sm" onclick="tmFilterAll()">🌐 All</button>
+    <button class="btn-sm" onclick="tmResetZoom()">{_ico("crosshair", 13)} Reset</button>
+    <button class="btn-sm" onclick="tmToggleLabels()">{_ico("tag", 13)} Labels</button>
+    <button class="btn-sm" onclick="tmFilterAlive()">{_ico("check", 13)} Alive only</button>
+    <button class="btn-sm" onclick="tmFilterAll()">{_ico("globe", 13)} All</button>
     <input id="tm-search" class="vs-search" style="max-width:200px" placeholder="Search node..." oninput="tmSearch()">
     <span id="tm-info" style="font-size:12px;color:var(--muted);margin-left:auto"></span>
   </div>
@@ -2431,7 +2626,7 @@ def _section_xss(xss):
     body += (f'<div style="display:flex;gap:8px;margin-bottom:16px">'
             f'{_stat(len(findings), "XSS Findings", "orange", "💥")}'
             f'{_stat(dialog_n, "Dialog confirmed", "red", "✅")}'
-            f'{_stat(scanner_n, "Scanner verified (no dialog capture)", "orange", "🔴")}'
+            f'{_stat(scanner_n, "Scanner verified (no dialog capture)", "orange", "⚠️")}'
             f'{_stat(unconfirmed_n, "Unconfirmed (reflected/grep only)", "gray", "❔")}'
             f'{_stat(risk_label, "Risk Level", risk_color, "🎯")}</div>'
             f'<div class="cat-desc" style="margin-bottom:16px">'
@@ -2476,7 +2671,7 @@ def _section_xss(xss):
                    if s.get("screenshot") else "")
                 + '</div>')
         body += ('<div class="subsection-label" style="margin-bottom:10px">'
-                 f'✅ Confirmed XSS <span style="color:var(--muted);font-weight:400">'
+                 f'Confirmed XSS <span style="color:var(--muted);font-weight:400">'
                  f'({len(confirmed_shots)} injection point(s) — a real dialog fired on replay, screenshot below)'
                  '</span></div>' + cards)
 
@@ -2496,7 +2691,7 @@ def _section_xss(xss):
                 + f'<img src="{_e(s["screenshot"])}" alt="XSS verified screenshot" loading="lazy">'
                 + '</div>')
         body += ('<div class="subsection-label" style="margin:18px 0 10px">'
-                 f'🔴 Verified XSS <span style="color:var(--muted);font-weight:400">'
+                 f'Verified XSS <span style="color:var(--muted);font-weight:400">'
                  f'({len(pictured)} — screenshot of the payload in the page)'
                  '</span></div>' + cards)
 
@@ -2530,8 +2725,8 @@ def _section_xss(xss):
                                        key=lambda kv: (0 if kv[1].get("dialog") else (1 if kv[1].get("scanner") else 2),
                                                        -len(kv[1]["payloads"]))):
             grows.append([
-                ("✅ CONFIRMED (dialog fired)" if g.get("dialog")
-                 else ("scanner verified" if g.get("scanner") else "unconfirmed — check context")),
+                ("Confirmed (dialog fired)" if g.get("dialog")
+                 else ("Scanner verified" if g.get("scanner") else "Unconfirmed — check context")),
                 param,
                 base,
                 str(len(g["payloads"])),
@@ -2594,7 +2789,7 @@ def _section_xss(xss):
             for r in rows_b
         )
         body += (f'<div class="alert-box alert-red" style="margin-bottom:16px;border-width:2px">'
-                 f'🔥 <strong>Blind XSS CONFIRMED</strong> — {len(blind_hits)} out-of-band callback'
+                 f'{_ico("alert", 14)} <strong>Blind XSS CONFIRMED</strong> — {len(blind_hits)} out-of-band callback'
                  f'{"s" if len(blind_hits) != 1 else ""} received on <code>{_e(blind_cb)}</code>. '
                  f'A payload actually executed somewhere reachable by this callback — treat this as a '
                  f'confirmed, exploitable XSS regardless of what the table below shows.'
@@ -2633,17 +2828,17 @@ def _section_xss(xss):
                 p = dict(p)
                 p["dialog"] = pu in _dialog_urls
                 if p.get("dialog"):
-                    st = "✅ CONFIRMED (dialog fired)"
+                    st = "Confirmed (dialog fired)"
                 elif p["confirmed"]:
-                    st = "🔴 scanner verified (no dialog capture)"
+                    st = "Scanner verified (no dialog capture)"
                 else:
-                    st = "🔴 reflected — verify context"
+                    st = "Reflected — verify context"
                 poc_rows.append([st, p.get("param", ""), p.get("payload", ""), pu, "row-red"])
         # sort confirmed first
-        poc_rows.sort(key=lambda r: 0 if r[0].startswith("✅") else 1)
+        poc_rows.sort(key=lambda r: 0 if r[0].startswith("Confirmed") else 1)
         if poc_rows:
             body += ('<div class="subsection-label" style="margin-top:22px;margin-bottom:6px">'
-                     f'🔴 Vulnerable — ready-to-open PoC URLs '
+                     f'Vulnerable — ready-to-open PoC URLs '
                      f'<span style="color:var(--muted);font-weight:400">({len(poc_rows)} — '
                      f'each row is a full URL with the payload already in it; click ⧉ to copy the '
                      f'whole thing, or open it in a browser)</span></div>'
@@ -2652,11 +2847,11 @@ def _section_xss(xss):
 
         # ── all tested (was it even scanned?) ──
         _cov_label = {
-            "vulnerable": "🔴 VULNERABLE",
-            "clean": "🟢 clean",
-            "incomplete": "🟡 time ran out — this URL did not finish",
-            "not_scanned": "⚪ not started",
-            "same_param": "↪ same parameter already confirmed",
+            "vulnerable": "Vulnerable",
+            "clean": "Clean",
+            "incomplete": "Time ran out — this URL did not finish",
+            "not_scanned": "Not started",
+            "same_param": "Same parameter already confirmed",
         }
         _cov_row = {"vulnerable": "row-red", "clean": "row-green"}
         rows_t = []
@@ -2813,7 +3008,7 @@ def _section_ai(ai_result: dict, scan_dir) -> str:
 <p class="sec-sub">{_e(sub_txt)}</p>
 </div></div></div>
 <div class="ai-bar">
-  <button class="ai-btn" id="ai-run" onclick="aiRun(false)">✨ Run AI Analysis</button>
+  <button class="ai-btn" id="ai-run" onclick="aiRun(false)">Run AI Analysis</button>
   <button class="ai-btn ai-btn-ghost" id="ai-rerun" onclick="aiRun(true)" hidden>Re-run</button>
   <span class="ai-status" id="ai-status"></span>
 </div>
@@ -2859,7 +3054,7 @@ def _section_tech(tech):
             for t in tech]
     body = (f'<div style="display:flex;margin-bottom:16px">'
             f'{_stat(len(tech), "Targets", "blue", "⚙️")}'
-            f'{_stat(high, "High Risk", "orange", "🔴")}</div>')
+            f'{_stat(high, "High Risk", "orange", "⚠️")}</div>')
     body += _vtable(["URL", "Status", "Score", "Risk", "Technologies"], rows, "vt-tech")
 
     tech_risk = {}
@@ -2916,10 +3111,10 @@ def _section_extra(extra):
 
     tabs = [
         ("cors", f"CORS ({len(cors_vuln)})",
-         (f'<div class="cat-desc" style="border-left-color:#fb923c">⚠️ Origin yansitma / wildcard+credentials kombinasyonu — sadece header incelendi, exploit denenmedi</div>'
+         (f'<div class="cat-desc" style="border-left-color:#fb923c">{_ico("alert", 13)} Reflected Origin or wildcard with credentials — headers inspected only, no exploit attempted</div>'
           + (_vtable(["URL", "Detail", "ACAO", "ACAC"], cors_rows, "vt-extra-cors") if cors_rows else _empty("No CORS misconfiguration found")))),
         ("takeover", f"Takeover ({len(tko_vuln)})",
-         (f'<div class="cat-desc" style="border-left-color:#ef4444">⚠️ CNAME fingerprint + HTTP govde imzasi eslesti — devralma denenmedi, sadece tespit</div>'
+         (f'<div class="cat-desc" style="border-left-color:#ef4444">{_ico("alert", 13)} CNAME fingerprint and HTTP body signature matched — detection only, no takeover attempted</div>'
           + (_vtable(["Host", "Service", "CNAME", "Detail"], tko_rows, "vt-extra-tko") if tko_rows else _empty("No subdomain takeover risk found")))),
         ("bucket", f"Cloud Buckets ({len(bucket_vuln)})",
          (f'<div class="cat-desc" style="border-left-color:#ef4444">'
@@ -2938,89 +3133,582 @@ def _section_extra(extra):
             f'</div></div></div>{body}</div>')
 
 
+# ── Stage 16 / 17 data, assessment model, executive summary, exports ─────────
+_DASH = "\u2014"
+
+
+def _parse_stage_json(d, rel: str) -> dict:
+    p = Path(d) / rel
+    try:
+        data = json.loads(p.read_text(encoding="utf-8", errors="replace")) if p.exists() else {}
+    except (OSError, ValueError):
+        data = {}
+    return data if isinstance(data, dict) else {}
+
+
+def _parse_posture(d) -> dict:
+    return _parse_stage_json(d, "16_posture/posture.json")
+
+
+def _parse_cti(d) -> dict:
+    return _parse_stage_json(d, "17_cti/cti.json")
+
+
+def _parse_zap(d) -> dict:
+    return _parse_stage_json(d, "18_zap/zap_alerts.json")
+
+
+_ASSESS_STAGES = {6: "XSS testing", 7: "Template scan", 10: "JS analysis", 12: "CORS / takeover / bucket",
+                  13: "API discovery", 14: "Port scan", 15: "Open redirect", 16: "Security posture",
+                  17: "Threat intelligence", 18: "ZAP active scan"}
+
+
+def _iso_short(v) -> str:
+    return str(v or "")[:16].replace("T", " ")
+
+
+def _assessment(target, ts, findings, smry_json, scan_dir, subs, alive, urls, network, cti) -> dict:
+    """Everything the executive summary, the print document and report.md
+    say, computed once so the three never disagree."""
+    counts = {sv: 0 for sv in _SEV_ORDER}
+    for f in findings:
+        counts[f["sev"]] += 1
+    level = next((sv for sv in _SEV_ORDER[:4] if counts[sv]), "none")
+    state = _parse_stage_json(scan_dir, "checkpoints/state.json")
+    stages = state.get("stages") if isinstance(state.get("stages"), dict) else {}
+    method = []
+    for key in sorted(stages, key=lambda k: int(k) if str(k).isdigit() else 99):
+        rec = stages[key] if isinstance(stages[key], dict) else {}
+        method.append({"n": key, "title": rec.get("title") or "", "status": rec.get("status") or "",
+                       "duration": _fmt_dur(rec.get("duration_sec")),
+                       "finished": _iso_short(rec.get("finished"))})
+    ran = {str(m["n"]) for m in method if m["status"] in ("done", "partial", "tool_error")}
+    not_run = [label for n, label in _ASSESS_STAGES.items() if str(n) not in ran]
+    partial = [m["title"] or f"stage {m['n']}" for m in method if m["status"] in ("partial", "failed")]
+    recs, seen = [], set()
+    for f in findings:
+        if f["sev"] == "info" or not f.get("remediation") or f["remediation"] in seen:
+            continue
+        seen.add(f["remediation"])
+        recs.append({"sev": f["sev"], "title": f["title"], "text": f["remediation"]})
+        if len(recs) == 8:
+            break
+    open_ports = sum(len(h.get("ports") or []) for h in (network or {}).get("hosts") or [])
+    scope = _parse_stage_json(scan_dir, "scope.json")
+    resume = smry_json.get("resume") if isinstance(smry_json.get("resume"), dict) else {}
+    return {
+        "target": target, "generated": ts,
+        "started": _iso_short(state.get("created")), "ended": _iso_short(state.get("updated")),
+        "complete": bool(resume.get("completed", state.get("completed", True))),
+        "counts": counts, "total": len(findings), "level": level,
+        "top": [f for f in findings if f["sev"] != "info"][:10],
+        "recommendations": recs, "method": method, "not_run": not_run, "partial": partial,
+        "stats": {"Subdomains": len(subs.get("all") or []), "Live hosts": len(alive),
+                  "URLs": len(urls.get("_collected") or urls.get("_all") or []),
+                  "Public IPs": int(((cti or {}).get("checked") or {}).get("ips") or 0),
+                  "Open ports": open_ports},
+        "scope": scope,
+    }
+
+
+def _summary_sentences(a: dict) -> list:
+    c = a["counts"]
+    when = f"between {a['started']} and {a['ended']}" if a["started"] else f"on {a['generated'][:10]}"
+    out = [f"ReconX assessed {a['target']} {when}."]
+    if a["total"]:
+        parts = [f"{c[sv]} {('informational' if sv == 'info' else sv)}" for sv in _SEV_ORDER if c[sv]]
+        out.append(f"The assessment recorded {a['total']} finding{'s' if a['total'] != 1 else ''}: "
+                   f"{', '.join(parts)}.")
+        if a["level"] != "none":
+            out.append(f"Overall risk is rated {a['level'].upper()}, the highest severity observed. "
+                       f"The most severe issue is \u201c{a['top'][0]['title']}\u201d.")
+        else:
+            out.append("Every finding is informational; none carries a risk rating.")
+    else:
+        out.append("The stages that ran recorded no findings. That is not evidence the target is free "
+                   "of vulnerabilities; see Coverage and limitations.")
+    if not a["complete"]:
+        out.append("The scan stopped before every planned stage finished, so results are incomplete.")
+    return out
+
+
+def _sev_count_table(counts: dict) -> str:
+    cells = "".join(f'<td><span class="sev sev-{sv}">{sv.upper()}</span></td><td class="num">{counts[sv]}</td>'
+                    for sv in _SEV_ORDER)
+    return f'<table class="doc-table sev-counts"><tbody><tr>{cells}</tr></tbody></table>'
+
+
+def _section_summary(a: dict, findings: list) -> str:
+    idx = {f["id"]: i for i, f in enumerate(findings)}
+    meta = [("Target", a["target"]), ("Report generated", a["generated"]),
+            ("Scan window", f"{a['started']} \u2013 {a['ended']}" if a["started"] else _DASH),
+            ("Scan status", "Complete" if a["complete"] else "Stopped early (resumable)"),
+            ("Overall risk", a["level"].upper())]
+    sc = a.get("scope") or {}
+    if sc.get("include") or sc.get("exclude"):
+        meta.append(("Scope rules", f"{len(sc.get('include') or [])} include \u00b7 "
+                                    f"{len(sc.get('exclude') or [])} exclude"))
+    meta_html = "".join(f'<div><dt>{_e(k)}</dt><dd>{_e(v)}</dd></div>' for k, v in meta)
+    stats_html = "".join(f'<div class="doc-stat"><b>{v:,}</b><span>{_e(k)}</span></div>'
+                         for k, v in a["stats"].items())
+    top_rows = "".join(
+        f'<tr class="clickable" onclick="fdOpen({idx.get(f["id"], 0)})"><td>{_sev_chip(f["sev"])}</td>'
+        f'<td>{_e(f["title"])}<div class="f-kind">{_e(f["kind_label"])}</div></td>'
+        f'<td class="mono wrap">{_e(f["url"] or f["count"] or _DASH)}</td></tr>'
+        for f in a["top"])
+    top_html = (f'<table class="doc-table"><thead><tr><th style="width:110px">Severity</th><th>Finding</th>'
+                f'<th>Location</th></tr></thead><tbody>{top_rows}</tbody></table>'
+                if top_rows else '<p class="doc-muted">No rated findings.</p>')
+    rec_html = ("<ol class=\"doc-recs\">" + "".join(
+        f'<li><span class="sev sev-{r["sev"]}">{r["sev"].upper()}</span> <b>{_e(r["title"])}</b>'
+        f'<p>{_e(r["text"])}</p></li>' for r in a["recommendations"]) + "</ol>"
+                if a["recommendations"] else '<p class="doc-muted">No remediation actions required by the '
+                                             'findings recorded.</p>')
+    cov = []
+    if a["not_run"]:
+        cov.append("Not run: " + ", ".join(a["not_run"]) + ".")
+    if a["partial"]:
+        cov.append("Incomplete: " + ", ".join(a["partial"]) + ".")
+    cov.append("Automated testing finds a subset of issues; business-logic, authorization and chained "
+               "attacks need manual review. Every finding should be confirmed before it is reported.")
+    method_rows = "".join(
+        f'<tr><td class="num">{_e(m["n"])}</td><td>{_e(m["title"])}</td>'
+        f'<td><span class="st st-{_e(m["status"] or "none")}">{_e(m["status"] or _DASH)}</span></td>'
+        f'<td class="num">{_e(m["duration"] or _DASH)}</td></tr>' for m in a["method"])
+    method_rows = method_rows or '<tr><td colspan="4">No stage record</td></tr>'
+    scope_html = ""
+    if sc:
+        rows = [("Roots", ", ".join(sc.get("roots") or []) or _DASH),
+                ("Include", ", ".join(sc.get("include") or []) or _DASH),
+                ("Exclude", ", ".join(sc.get("exclude") or []) or _DASH)]
+        scope_html = ('<h3 class="doc-h">Scope</h3><dl class="doc-kv">' +
+                      "".join(f'<div><dt>{k}</dt><dd class="mono">{_e(v)}</dd></div>' for k, v in rows) + "</dl>")
+    return f'''<div id="s-summary" class="section">
+  <div class="sec-hdr"><div class="sec-hdr-inner"><div><h2>Executive Summary</h2>
+    <p class="sec-sub">Assessment overview for {_e(a["target"])} &middot; printable as the report cover</p></div>
+    <div class="sec-actions"><button type="button" class="btn-sm" onclick="printReport()">{_ico("printer", 14)} Print / PDF</button></div>
+  </div></div>
+  <article class="doc">
+    <header class="doc-head">
+      <div class="doc-eyebrow">Security Assessment Report</div>
+      <h1 class="doc-title">{_e(a["target"])}</h1>
+      <dl class="doc-meta">{meta_html}</dl>
+    </header>
+    <h3 class="doc-h">Summary</h3>
+    {"".join(f"<p>{_e(t)}</p>" for t in _summary_sentences(a))}
+    {_sev_count_table(a["counts"])}
+    <div class="doc-stats">{stats_html}</div>
+    <h3 class="doc-h">Key findings</h3>
+    {top_html}
+    <h3 class="doc-h">Recommended actions</h3>
+    {rec_html}
+    <h3 class="doc-h">Coverage and limitations</h3>
+    {"".join(f"<p>{_e(t)}</p>" for t in cov)}
+    {scope_html}
+    <h3 class="doc-h">Methodology</h3>
+    <table class="doc-table"><thead><tr><th style="width:56px">Stage</th><th>Activity</th><th style="width:110px">Status</th>
+    <th style="width:90px">Duration</th></tr></thead><tbody>{method_rows}</tbody></table>
+  </article>
+</div>'''
+
+
+def _print_findings(findings: list) -> str:
+    """Detailed findings for the printed report. Hidden on screen; the
+    triage state (status, note, false positives) is applied before printing."""
+    if not findings:
+        return ""
+    cards = []
+    for n, f in enumerate(findings, 1):
+        kv = [("Location", f["url"] or f["count"])]
+        if f.get("poc") and f["poc"] != f["url"]:
+            kv.append(("Proof of concept", f["poc"]))
+        kv += [("Classification", " \u00b7 ".join(x for x in (f.get("cwe"), f.get("owasp")) if x))]
+        kv += [(k, v) for k, v in f["details"]]
+        rows = "".join(f'<div><dt>{_e(k)}</dt><dd>{_e(v)}</dd></div>' for k, v in kv if v)
+        fix = f'<div class="pf-fix"><b>Remediation</b><p>{_e(f["remediation"])}</p></div>' if f.get("remediation") else ""
+        cards.append(
+            f'<section class="pf" data-fid="{_e(f["id"])}"><header><span class="pf-n">F-{n:03d}</span>'
+            f'{_sev_chip(f["sev"])}<span class="pf-kind">{_e(f["kind_label"])}</span>'
+            f'<span class="pf-status"></span></header><h4>{_e(f["title"])}</h4>'
+            f'<dl class="doc-kv">{rows}</dl>{fix}<div class="pf-note"></div></section>')
+    return (f'<div class="print-only" id="print-findings"><h2 class="doc-h1">Detailed findings</h2>'
+            f'{"".join(cards)}</div>')
+
+
+def _section_posture(posture: dict, findings: list) -> str:
+    head = ('<div id="s-posture" class="section"><div class="sec-hdr"><div class="sec-hdr-inner"><div>'
+            '<h2>Security Posture</h2>')
+    if not posture:
+        return (head + '<p class="sec-sub">HTTP security headers, cookie flags, TLS and e-mail DNS</p>'
+                '</div></div></div>' + _empty("Stage 16 has not run. Run it from the Scan Center or with "
+                                              "python3 reconX.py --session-dir <dir> --stage16") + "</div>")
+    issues = [f for f in findings if f["kind"] == "posture"]
+    idx = {f["id"]: i for i, f in enumerate(findings)}
+    chk = posture.get("checked") or {}
+    email = posture.get("email") or {}
+    sub = (f'{chk.get("origins", 0)} origin(s) &middot; {chk.get("tls_hosts", 0)} TLS host(s)'
+           + (f' &middot; SPF/DMARC for {_e(email.get("domain", ""))}' if email else ""))
+    issue_rows = "".join(
+        f'<tr class="clickable" onclick="fdOpen({idx[f["id"]]})"><td>{_sev_chip(f["sev"])}</td>'
+        f'<td>{_e(f["title"])}</td><td class="num">{_e(f["count"] or "1 target")}</td>'
+        f'<td class="mono">{_e(f["cwe"])}</td></tr>' for f in issues)
+    issues_html = (f'<div class="panel panel-flush"><table class="ftable"><thead><tr><th style="width:110px">Severity</th>'
+                   f'<th>Check</th><th style="width:120px">Scope</th><th style="width:110px">CWE</th></tr></thead>'
+                   f'<tbody>{issue_rows}</tbody></table></div>' if issues else _empty("No posture weakness found"))
+
+    def yes(v, good="Present", bad="Missing"):
+        return f'<span class="st st-{"done" if v else "failed"}">{good if v else bad}</span>'
+    hdr_rows = []
+    for h in posture.get("headers") or []:
+        hh = h.get("headers") or {}
+        if h.get("error") or h.get("skipped"):
+            hdr_rows.append(f'<tr><td class="mono">{_e(h.get("url"))}</td><td class="num">{h.get("status") or _DASH}</td>'
+                            f'<td colspan="6" class="doc-muted">{_e(h.get("error") or h.get("skipped"))}</td></tr>')
+            continue
+        https = str(h.get("final_url", "")).startswith("https://")
+        csp = hh.get("content-security-policy", "")
+        hdr_rows.append(
+            f'<tr><td class="mono">{_e(h.get("url"))}</td><td class="num">{h.get("status")}</td>'
+            f'<td>{yes(hh.get("strict-transport-security")) if https else yes(False, bad="No HTTPS")}</td>'
+            f'<td>{yes(csp)}</td><td>{yes(hh.get("x-frame-options") or "frame-ancestors" in csp.lower())}</td>'
+            f'<td>{yes(hh.get("x-content-type-options"))}</td><td>{yes(hh.get("referrer-policy"))}</td>'
+            f'<td class="mono">{_e(hh.get("server") or _DASH)}</td></tr>')
+    hdr_html = (f'<div class="panel panel-flush"><div class="ftable-wrap"><table class="ftable"><thead><tr>'
+                f'<th>Origin</th><th>HTTP</th><th>HSTS</th><th>CSP</th><th>Framing</th><th>nosniff</th>'
+                f'<th>Referrer</th><th>Server</th></tr></thead><tbody>{"".join(hdr_rows)}</tbody></table></div></div>'
+                if hdr_rows else _empty("No origin checked"))
+    tls_rows = []
+    for t in posture.get("tls") or []:
+        leg = t.get("legacy") or {}
+
+        def lg(k):
+            v = leg.get(k)
+            return '<span class="doc-muted">n/t</span>' if v is None else yes(not v, "Off", "On")
+        days = t.get("days_left")
+        tls_rows.append(
+            f'<tr><td class="mono">{_e(t.get("host"))}{"" if t.get("port") == 443 else ":" + str(t.get("port"))}</td>'
+            f'<td>{yes(t.get("trusted"), "Trusted", "Untrusted")}</td><td>{_e(t.get("issuer") or _DASH)}</td>'
+            f'<td class="num">{_e(str(t.get("not_after") or "")[:10] or _DASH)}</td>'
+            f'<td class="num">{days if isinstance(days, int) else _DASH}</td><td>{_e(t.get("protocol") or _DASH)}</td>'
+            f'<td>{lg("TLSv1.0")}</td><td>{lg("TLSv1.1")}</td></tr>'
+            + (f'<tr class="sub-row"><td colspan="8">{_e(t.get("error"))}</td></tr>' if t.get("error") else ""))
+    tls_html = (f'<div class="panel panel-flush"><div class="ftable-wrap"><table class="ftable"><thead><tr>'
+                f'<th>Host</th><th>Certificate</th><th>Issuer</th><th>Expires</th><th>Days</th><th>Negotiated</th>'
+                f'<th>TLS 1.0</th><th>TLS 1.1</th></tr></thead><tbody>{"".join(tls_rows)}</tbody></table></div></div>'
+                if tls_rows else _empty("No HTTPS host checked"))
+    if email:
+        rows = [("Domain", email.get("domain")), ("MX", ", ".join(email.get("mx") or []) or "none"),
+                ("SPF", " | ".join(email.get("spf") or []) or "missing"), ("DMARC", email.get("dmarc") or "missing")]
+        email_html = ('<div class="panel"><dl class="doc-kv">' + "".join(
+            f'<div><dt>{k}</dt><dd class="mono">{_e(v)}</dd></div>' for k, v in rows) + "</dl></div>")
+    else:
+        email_html = _empty("E-mail DNS not checked (IP target or posture.email: false)")
+    tabs = [("issues", f"Issues ({len(issues)})", issues_html), ("headers", "Headers", hdr_html),
+            ("tls", "TLS", tls_html), ("email", "E-mail DNS", email_html)]
+    return head + f'<p class="sec-sub">{sub}</p></div></div></div>' + _tabs(tabs, "posture") + "</div>"
+
+
+def _section_zap(zap: dict, findings: list) -> str:
+    head = ('<div id="s-zap" class="section"><div class="sec-hdr"><div class="sec-hdr-inner"><div>'
+            '<h2>ZAP Active Scan</h2>')
+    if not zap:
+        return (head + '<p class="sec-sub">OWASP ZAP spider, passive and active rules</p></div></div></div>'
+                + _empty("Stage 18 has not run. Run it from the Scan Center (credentials optional) or with "
+                         "python3 reconX.py --session-dir <dir> --stage18") + "</div>")
+    idx = {f["id"]: i for i, f in enumerate(findings)}
+    rows_f = [f for f in findings if f["kind"] == "zap"]
+    auth = zap.get("auth") or {}
+    mode = auth.get("mode") or "none"
+    if mode == "browser":
+        state = ("done", "Signed in") if auth.get("ok") else ("failed", "Sign-in failed")
+        checks = auth.get("checks") or {}
+        names = {"username": "username field", "password": "password field", "session": "session handling",
+                 "verif": "logged-in check"}
+        detail = " &middot; ".join(f'{_e(lbl)} {"found" if checks.get(k) else "not found"}'
+                                   for k, lbl in names.items() if k in checks)
+        auth_html = (f'<span class="st st-{state[0]}">{state[1]}</span> '
+                     f'<span class="mono">{_e(auth.get("login_url"))}</span>'
+                     + (" (found automatically)" if auth.get("detected") else "")
+                     + (f'<div class="doc-muted" style="margin-top:4px">{detail}</div>' if detail else "")
+                     + ("" if auth.get("ok") else '<div class="doc-muted" style="margin-top:4px">Results cover '
+                        'the unauthenticated surface only. Check the credentials and the login URL.</div>'))
+    elif mode == "cookie":
+        auth_html = '<span class="st st-done">Session cookie</span> supplied for the run'
+    else:
+        auth_html = '<span class="st st-pending">Unauthenticated</span> no credentials given'
+    by = {}
+    for f in rows_f:
+        by[f["sev"]] = by.get(f["sev"], 0) + 1
+    sub = (f'{len(rows_f)} alert group(s) &middot; {zap.get("seeds", 0):,} seed URL(s) &middot; '
+           f'{_fmt_dur(zap.get("duration_sec")) or _DASH}'
+           + (' &middot; <span class="st st-failed">incomplete</span>' if zap.get("status") != "done" else ""))
+    rows = "".join(
+        f'<tr class="clickable" onclick="fdOpen({idx[f["id"]]})"><td>{_sev_chip(f["sev"])}</td>'
+        f'<td>{_e(f["title"])}</td><td class="mono">{_e(f["url"] or _DASH)}</td>'
+        f'<td class="num">{_e(f["count"] or "1")}</td><td class="mono">{_e(f["cwe"] or _DASH)}</td></tr>'
+        for f in rows_f)
+    table = (f'<div class="panel panel-flush"><div class="ftable-wrap"><table class="ftable"><thead><tr>'
+             f'<th style="width:110px">Severity</th><th>Alert</th><th>Location</th>'
+             f'<th style="width:110px">Instances</th><th style="width:100px">CWE</th></tr></thead>'
+             f'<tbody>{rows}</tbody></table></div></div>' if rows_f else _empty("ZAP raised no alert"))
+    sev_line = " &middot; ".join(f"{by[k]} {k}" for k in _SEV_ORDER if by.get(k)) or "none"
+    return (head + f'<p class="sec-sub">{sub}</p></div></div></div>'
+            f'<div class="panel" style="margin-bottom:16px"><table class="doc-table"><tbody>'
+            f'<tr><th style="width:160px">Authentication</th><td>{auth_html}</td></tr>'
+            f'<tr><th>Alerts</th><td>{sev_line}</td></tr>'
+            f'<tr><th>Start URLs</th><td class="mono wrap">{_e(", ".join(zap.get("start_urls") or []))}</td></tr>'
+            f'<tr><th>Not reported here</th><td class="doc-muted">Header, cookie-flag and banner alerts: '
+            f'see Security Posture. Low-confidence alerts are listed one severity lower; '
+            f'false positives are dropped.</td></tr>'
+            f'</tbody></table></div>{table}</div>')
+
+
+def _section_cti(cti: dict, findings: list) -> str:
+    head = ('<div id="s-cti" class="section"><div class="sec-hdr"><div class="sec-hdr-inner"><div>'
+            '<h2>Threat Intelligence</h2>')
+    if not cti:
+        return (head + '<p class="sec-sub">Passive intelligence on the domain and its IPs</p></div></div></div>'
+                + _empty("Stage 17 has not run. Run it from the Scan Center or with "
+                         "python3 reconX.py --session-dir <dir> --stage17") + "</div>")
+    idx = {f["id"]: i for i, f in enumerate(findings)}
+    sigs = [f for f in findings if f["kind"] == "intel"]
+    src_html = " ".join(
+        f'<span class="st st-{"done" if v == "ok" else "failed" if str(v).startswith("error") else "skipped"}" '
+        f'title="{_e(v)}">{_e(k.replace("_", " "))}</span>' for k, v in (cti.get("sources") or {}).items())
+    sig_rows = "".join(
+        f'<tr class="clickable" onclick="fdOpen({idx[f["id"]]})"><td>{_sev_chip(f["sev"])}</td>'
+        f'<td>{_e(f["title"])}</td><td class="mono wrap">{_e(f["url"] or f["count"])}</td></tr>' for f in sigs)
+    sig_html = (f'<div class="panel panel-flush"><table class="ftable"><thead><tr><th style="width:110px">Severity</th>'
+                f'<th>Signal</th><th>Target</th></tr></thead><tbody>{sig_rows}</tbody></table></div>'
+                if sigs else _empty("No threat-intelligence signal"))
+    dom = cti.get("domain") or {}
+    rd, vt, otx, us, uh = (dom.get(k) or {} for k in ("rdap", "virustotal", "otx", "urlscan", "urlhaus"))
+    kv = [("Domain", dom.get("domain") or _DASH)]
+    if rd.get("available"):
+        kv += [("Registrar", rd.get("registrar")), ("Created", rd.get("created")),
+               ("Expires", f'{rd.get("expires")} ({rd.get("days_left")} days)' if rd.get("expires") else ""),
+               ("Nameservers", ", ".join(rd.get("nameservers") or []))]
+    if vt:
+        kv.append(("VirusTotal", f'{vt.get("malicious", 0)} malicious \u00b7 {vt.get("suspicious", 0)} suspicious '
+                                 f'\u00b7 {vt.get("harmless", 0)} harmless \u00b7 reputation {vt.get("reputation", 0)}'))
+    if otx:
+        kv.append(("OTX pulses", f'{otx.get("pulse_count", 0)}' + (" (indicator whitelisted by OTX)"
+                                                                     if otx.get("whitelisted") else "")))
+    if uh:
+        kv.append(("URLhaus", f'{uh.get("url_count", 0)} malware URL(s)'))
+    if us:
+        kv.append(("urlscan.io", f'{us.get("total", 0):,} public scan(s)'))
+    dom_html = '<div class="panel"><dl class="doc-kv">' + "".join(
+        f'<div><dt>{_e(k)}</dt><dd>{_e(v)}</dd></div>' for k, v in kv if v) + "</dl></div>"
+    pulses = otx.get("pulses") or []
+    if pulses and not otx.get("whitelisted"):
+        dom_html += ('<div class="panel panel-flush" style="margin-top:12px"><table class="ftable"><thead><tr>'
+                     '<th>OTX pulse</th><th style="width:110px">Created</th><th>Malware / tags</th></tr></thead><tbody>'
+                     + "".join(f'<tr><td>{_e(p.get("name"))}</td><td class="num">{_e(p.get("created"))}</td>'
+                               f'<td>{_e(", ".join((p.get("malware") or []) + (p.get("tags") or []))[:160])}</td></tr>'
+                               for p in pulses) + "</tbody></table></div>")
+    ip_rows = []
+    for r in cti.get("ips") or []:
+        sh, asn = r.get("shodan") or {}, r.get("asn") or {}
+        vulns = sh.get("vulns") or []
+        ip_rows.append(
+            f'<tr><td class="mono">{_e(r.get("ip"))}</td><td class="mono wrap">{_e(", ".join(r.get("hosts") or [])[:120])}</td>'
+            f'<td>{_e(("AS" + asn["asn"] + " ") if asn.get("asn") else "")}{_e(asn.get("as_name", ""))}</td>'
+            f'<td>{_e(asn.get("country", ""))}</td><td class="mono wrap">{_e(", ".join(map(str, sh.get("ports") or [])) or _DASH)}</td>'
+            f'<td>{_e(", ".join(sh.get("tags") or []) or _DASH)}</td>'
+            f'<td class="mono wrap" title="{_e(", ".join(vulns))}">{len(vulns) or _DASH}</td></tr>')
+    ip_html = (f'<div class="panel panel-flush"><div class="ftable-wrap"><table class="ftable"><thead><tr><th>IP</th>'
+               f'<th>Hosts</th><th>ASN</th><th>Country</th><th>Ports (Shodan)</th><th>Tags</th><th>CVEs</th></tr></thead>'
+               f'<tbody>{"".join(ip_rows)}</tbody></table></div></div>' if ip_rows else _empty("No public IP looked up"))
+    scans = us.get("recent") or []
+    hist_html = (f'<div class="panel panel-flush"><div class="ftable-wrap"><table class="ftable"><thead><tr>'
+                 f'<th style="width:150px">Time (UTC)</th><th>URL</th><th>IP</th><th>Server</th><th>Status</th></tr></thead><tbody>'
+                 + "".join(f'<tr><td class="num">{_e(x.get("time"))}</td><td class="mono wrap">{_e(x.get("url"))}</td>'
+                           f'<td class="mono">{_e(x.get("ip"))}</td><td>{_e(x.get("server"))}</td>'
+                           f'<td class="num">{_e(x.get("status"))}</td></tr>' for x in scans)
+                 + "</tbody></table></div></div>") if scans else _empty("No public urlscan.io history")
+    chk = cti.get("checked") or {}
+    sub = (f'{chk.get("ips", 0)} public IP(s) looked up'
+           + (f' &middot; {chk.get("private_skipped")} private skipped' if chk.get("private_skipped") else ""))
+    tabs = [("signals", f"Signals ({len(sigs)})", sig_html), ("domain", "Domain", dom_html),
+            ("ips", f"IP intelligence ({len(ip_rows)})", ip_html), ("history", "Scan history", hist_html)]
+    return (head + f'<p class="sec-sub">{sub}</p></div></div></div>'
+            f'<div class="cti-sources"><span class="doc-muted">Sources</span>{src_html}</div>' + _tabs(tabs, "cti") + "</div>")
+
+
+# ── machine-readable exports ─────────────────────────────────────────────────
+def _export_record(f: dict) -> dict:
+    return {"id": f["id"], "severity": f["sev"], "type": f["kind"], "type_label": f["kind_label"],
+            "title": f["title"], "location": f["url"], "scope": f["count"], "poc": f["poc"],
+            "cwe": f.get("cwe", ""), "owasp": f.get("owasp", ""), "remediation": f.get("remediation", ""),
+            "details": {k: v for k, v in f["details"]}}
+
+
+def _markdown_report(a: dict, findings: list, version: str) -> str:
+    def esc(v):
+        return str(v or "").replace("|", "\\|").replace("\n", "<br>")
+    L = [f"# Security Assessment Report \u2014 {a['target']}", "",
+         f"| | |", "|---|---|", f"| Target | `{a['target']}` |", f"| Report generated | {a['generated']} |"]
+    if a["started"]:
+        L.append(f"| Scan window | {a['started']} \u2013 {a['ended']} |")
+    L += [f"| Scan status | {'Complete' if a['complete'] else 'Stopped early (resumable)'} |",
+          f"| Overall risk | **{a['level'].upper()}** |", f"| Tool | ReconX v{version} |", "",
+          "## Summary", ""] + _summary_sentences(a) + ["",
+          "| Critical | High | Medium | Low | Info |", "|---:|---:|---:|---:|---:|",
+          "| " + " | ".join(str(a["counts"][sv]) for sv in _SEV_ORDER) + " |", ""]
+    L += ["| " + " | ".join(a["stats"]) + " |", "|" + "---:|" * len(a["stats"]),
+          "| " + " | ".join(f"{v:,}" for v in a["stats"].values()) + " |", ""]
+    if a["recommendations"]:
+        L += ["## Recommended actions", ""]
+        L += [f"{i}. **[{r['sev'].upper()}] {r['title']}** \u2014 {r['text']}"
+              for i, r in enumerate(a["recommendations"], 1)]
+        L.append("")
+    L += ["## Findings", ""]
+    if findings:
+        L += ["| ID | Severity | Type | Title | Location |", "|---|---|---|---|---|"]
+        L += [f"| F-{i:03d} | {f['sev'].upper()} | {esc(f['kind_label'])} | {esc(f['title'])} | "
+              f"{esc(f['url'] or f['count'])} |" for i, f in enumerate(findings, 1)]
+        L.append("")
+        for i, f in enumerate(findings, 1):
+            L += [f"### F-{i:03d} \u00b7 [{f['sev'].upper()}] {f['title']}", ""]
+            if f["url"] or f["count"]:
+                L.append(f"- **Location:** `{f['url'] or f['count']}`")
+            if f.get("poc") and f["poc"] != f["url"]:
+                L.append(f"- **Proof of concept:** `{f['poc']}`")
+            cls = " \u00b7 ".join(x for x in (f.get("cwe"), f.get("owasp")) if x)
+            if cls:
+                L.append(f"- **Classification:** {cls}")
+            for k, v in f["details"]:
+                if "\n" in v:
+                    L += [f"- **{k}:**", "", "  ```", *("  " + ln for ln in v.splitlines()), "  ```"]
+                else:
+                    L.append(f"- **{k}:** {v}")
+            if f.get("remediation"):
+                L += ["", f"**Remediation.** {f['remediation']}"]
+            L.append("")
+    else:
+        L += ["No findings recorded.", ""]
+    L += ["## Coverage and limitations", ""]
+    if a["not_run"]:
+        L.append(f"- Not run: {', '.join(a['not_run'])}.")
+    if a["partial"]:
+        L.append(f"- Incomplete: {', '.join(a['partial'])}.")
+    L += ["- Automated testing finds a subset of issues; confirm every finding before reporting it.", "",
+          "## Methodology", "", "| Stage | Activity | Status | Duration |", "|---:|---|---|---:|"]
+    L += [f"| {m['n']} | {esc(m['title'])} | {m['status']} | {m['duration'] or _DASH} |" for m in a["method"]]
+    return "\n".join(L) + "\n"
+
+
+def _write_exports(scan_dir: Path, a: dict, findings: list, version: str) -> None:
+    recs = [_export_record(f) for f in findings]
+    doc = {"tool": "ReconX", "version": version, "target": a["target"], "generated": a["generated"],
+           "scan_window": {"start": a["started"], "end": a["ended"]}, "complete": a["complete"],
+           "overall_risk": a["level"], "counts": a["counts"], "findings": recs}
+    (scan_dir / "findings.json").write_text(json.dumps(doc, indent=2, ensure_ascii=False), encoding="utf-8")
+    buf = io.StringIO()
+    cols = ["id", "severity", "type_label", "title", "location", "scope", "cwe", "owasp", "remediation"]
+    w = csv.writer(buf)
+    w.writerow(cols)
+    for r in recs:
+        w.writerow([r[c] for c in cols])
+    (scan_dir / "findings.csv").write_text(buf.getvalue(), encoding="utf-8")
+    (scan_dir / "report.md").write_text(_markdown_report(a, findings, version), encoding="utf-8")
+
+
 # ── CSS ───────────────────────────────────────────────────────────────────────
 _CSS = """
-@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Source+Sans+3:ital,wght@0,400;0,500;0,600;0,700;1,400&display=swap');
 :root{
-  --bg:#f4efe6;
-  --bg-2:#fbf7f1;
-  --surface1:#fbf7f1;
-  --surface2:#f3ece2;
-  --surface3:#e8dfd2;
-  --surface4:#ddd2c2;
-  --border:#ddd2c0;
-  --border2:#c9bba6;
-  --border-glass:#ddd2c0;
-  --text:#1a1814;
-  --text-dim:#2c2822;
-  --muted:#4a433a;
-  --muted2:#5c5348;
-  --accent:#1e3a5f;
-  --accent-fill:#1e3a5f;
-  --accent2:#1a4468;
-  --accent-glow:rgba(30,58,95,.14);
-  --green:#0b5c38;
-  --green-bg:#e5f4eb;
-  --green-border:#8fcfad;
-  --chip-green-bg:#e5f4eb;
-  --chip-green-fg:#0b5c38;
-  --chip-green-bd:#8fcfad;
-  --red:#9f1239;
-  --red-bg:#fde8ea;
-  --orange:#9a3412;
-  --orange-bg:#fff6ee;
-  --yellow:#854d0e;
-  --purple:#5925dc;
-  --cyan:#0e7490;
-  --hairline:rgba(30,58,95,.22);
-  --grid:rgba(30,58,95,.055);
-  --mono:'IBM Plex Mono',ui-monospace,monospace;
-  --sans:'Source Sans 3','Segoe UI',sans-serif;
-  --display:'Source Sans 3','Segoe UI',sans-serif;
-  --sw:268px;
-  --radius:14px;
-  --radius-sm:10px;
-  --shadow:0 8px 24px rgba(28,36,48,.08);
-  --shadow-sm:0 1px 2px rgba(28,36,48,.05);
-  --nav-active:#e8dfd2;
+  --sev-critical:#8a1538;--sev-critical-bg:#fbe9ee;--sev-critical-bd:#efb8c7;--sev-critical-fill:#b4234d;
+  --sev-high:#9a2c12;--sev-high-bg:#fdeee8;--sev-high-bd:#f2c1ae;--sev-high-fill:#dc4a1d;
+  --sev-medium:#7c5a06;--sev-medium-bg:#fdf5dc;--sev-medium-bd:#ead48e;--sev-medium-fill:#d39e0b;
+  --sev-low:#1e4a7a;--sev-low-bg:#e9f1fa;--sev-low-bd:#b5cde8;--sev-low-fill:#3b6fb6;
+  --sev-info:#475467;--sev-info-bg:#f2f4f7;--sev-info-bd:#d0d5dd;--sev-info-fill:#98a2b3;
+  --sev-ok:#0e5a3a;--sev-ok-bg:#e8f5ee;--sev-ok-bd:#a6d8bd;
+  --bg:#f4f5f7;
+  --bg-2:#ffffff;
+  --surface1:#ffffff;
+  --surface2:#f6f7f9;
+  --surface3:#eceef2;
+  --surface4:#e1e4e9;
+  --border:#dfe2e7;
+  --border2:#c9ced6;
+  --border-glass:#dfe2e7;
+  --text:#101828;
+  --text-dim:#1d2939;
+  --muted:#475467;
+  --muted2:#667085;
+  --accent:#1f3a68;
+  --accent-fill:#1f3a68;
+  --accent2:#16305a;
+  --accent-glow:rgba(31,58,104,.12);
+  --green:#0e5a3a;
+  --green-bg:#e8f5ee;
+  --green-border:#a6d8bd;
+  --chip-green-bg:#e8f5ee;
+  --chip-green-fg:#0e5a3a;
+  --chip-green-bd:#a6d8bd;
+  --red:#8a1538;
+  --red-bg:#fbe9ee;
+  --orange:#9a2c12;
+  --orange-bg:#fdeee8;
+  --yellow:#7c5a06;
+  --purple:#4a3a8c;
+  --cyan:#0b5f73;
+  --hairline:rgba(16,24,40,.12);
+  --grid:rgba(16,24,40,.04);
+  --mono:'JetBrains Mono','SFMono-Regular',Menlo,Consolas,'DejaVu Sans Mono','Liberation Mono',monospace;
+  --sans:'Inter','Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif;
+  --display:'Inter','Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif;
+  --sw:256px;
+  --radius:8px;
+  --radius-sm:6px;
+  --shadow:0 1px 3px rgba(16,24,40,.08),0 1px 2px rgba(16,24,40,.04);
+  --shadow-sm:0 1px 2px rgba(16,24,40,.05);
+  --nav-active:#eef1f6;
   color-scheme:light;
 }
 html[data-theme="dark"]{
-  --bg:#161311;
-  --bg-2:#1e1a17;
-  --surface1:#241f1b;
-  --surface2:#2c2622;
-  --surface3:#352f29;
-  --surface4:#403932;
-  --border:#4a4338;
-  --border2:#5c5346;
-  --border-glass:#4a4338;
-  --text:#f7f3ec;
-  --text-dim:#e7e0d4;
-  --muted:#c9bfb1;
-  --muted2:#b3a898;
-  --accent:#c5d9f2;
-  --accent-fill:#1c4e8c;
-  --accent2:#e4eef9;
-  --accent-glow:rgba(110,162,224,.22);
-  --green:#d2f5e3;
-  --green-bg:#17352a;
-  --green-border:#3d7a58;
-  --chip-green-bg:#17352a;
-  --chip-green-fg:#d2f5e3;
-  --chip-green-bd:#3d7a58;
-  --red:#f3c1ba;
-  --red-bg:#3a2422;
-  --orange:#f0c9a4;
-  --orange-bg:#3a2c20;
-  --yellow:#ead392;
-  --purple:#ddd0ff;
-  --cyan:#b7e4ee;
-  --hairline:rgba(247,243,236,.16);
-  --grid:rgba(247,243,236,.045);
-  --shadow:0 8px 24px rgba(0,0,0,.35);
-  --shadow-sm:0 1px 2px rgba(0,0,0,.28);
-  --nav-active:#322c26;
+  --sev-critical:#f4b4c4;--sev-critical-bg:#3a1a24;--sev-critical-bd:#6e2c40;--sev-critical-fill:#e0446d;
+  --sev-high:#f5bfa8;--sev-high-bg:#3a2119;--sev-high-bd:#6e3b2a;--sev-high-fill:#f06a3c;
+  --sev-medium:#ecd28a;--sev-medium-bg:#332a14;--sev-medium-bd:#615020;--sev-medium-fill:#e2b02c;
+  --sev-low:#b3cdee;--sev-low-bg:#16263a;--sev-low-bd:#2f4a6e;--sev-low-fill:#5b8fd6;
+  --sev-info:#c3cad5;--sev-info-bg:#1f2630;--sev-info-bd:#3a4452;--sev-info-fill:#7d8796;
+  --sev-ok:#b9e8cf;--sev-ok-bg:#12301f;--sev-ok-bd:#2f6a4a;
+  --bg:#0e131a;
+  --bg-2:#121821;
+  --surface1:#151c25;
+  --surface2:#1a222d;
+  --surface3:#212a36;
+  --surface4:#29333f;
+  --border:#29323e;
+  --border2:#37414e;
+  --border-glass:#29323e;
+  --text:#e7ebf0;
+  --text-dim:#d3d9e1;
+  --muted:#a2acba;
+  --muted2:#8c97a6;
+  --accent:#a9c3ec;
+  --accent-fill:#2c5291;
+  --accent2:#d4e2f7;
+  --accent-glow:rgba(120,160,225,.18);
+  --green:#b9e8cf;
+  --green-bg:#12301f;
+  --green-border:#2f6a4a;
+  --chip-green-bg:#12301f;
+  --chip-green-fg:#b9e8cf;
+  --chip-green-bd:#2f6a4a;
+  --red:#f4b4c4;
+  --red-bg:#3a1a24;
+  --orange:#f5bfa8;
+  --orange-bg:#3a2119;
+  --yellow:#ecd28a;
+  --purple:#cfc4f5;
+  --cyan:#a8dbe6;
+  --hairline:rgba(231,235,240,.12);
+  --grid:rgba(231,235,240,.035);
+  --shadow:0 1px 3px rgba(0,0,0,.4);
+  --shadow-sm:0 1px 2px rgba(0,0,0,.3);
+  --nav-active:#1d2632;
   color-scheme:dark;
 }
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
@@ -3098,7 +3786,8 @@ button,input,select,textarea{font-family:inherit;color:inherit}
   content:'';position:absolute;right:12px;top:50%;transform:translateY(-50%);
   width:6px;height:6px;background:var(--accent);border-radius:50%;box-shadow:0 0 8px var(--accent-glow);
 }
-.nav-ico{font-size:14px;width:20px;text-align:center;flex-shrink:0;filter:saturate(1.1)}
+.ico{display:inline-block;vertical-align:-.15em;flex-shrink:0}
+.nav-ico{width:20px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
 .nav-cnt{
   margin-left:auto;background:var(--surface3);color:var(--text-dim);
   font-size:12px;padding:2px 8px;border-radius:20px;font-family:var(--mono);
@@ -3115,6 +3804,15 @@ button,input,select,textarea{font-family:inherit;color:inherit}
 .scan-card:hover{border-color:var(--border2)}
 .scan-card.scan-flash{border-color:var(--accent);box-shadow:0 0 0 3px rgba(96,165,250,.18)}
 .scan-card h4{margin:0;font-size:16px;font-weight:650;letter-spacing:-.01em;display:flex;align-items:center;gap:8px}
+.zap-auth{border:1px solid var(--border);border-radius:var(--radius-sm);padding:8px 10px;font-size:13px}
+.zap-auth summary{cursor:pointer;font-weight:600;color:var(--text)}
+.zap-auth-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px 10px;margin-top:10px}
+.zap-auth-grid label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--text-dim)}
+.zap-auth-grid label.wide{grid-column:1/-1}
+.zap-auth-grid input{box-sizing:border-box;width:100%;min-width:0;font:inherit;font-size:13px;padding:7px 9px;border:1px solid var(--border2);border-radius:var(--radius-sm);background:var(--surface2);color:var(--text)}
+.zap-auth-grid input:focus{outline:2px solid var(--sev-low-bd);outline-offset:0}
+.zap-auth-note{font-size:12px;color:var(--muted);margin-top:8px;line-height:1.5}
+.zap-warn{font-size:12px;color:var(--text-dim);border-left:3px solid var(--sev-medium-fill);padding:2px 0 2px 8px;margin-top:2px}
 .scan-card .scan-desc{font-size:14.5px;color:var(--text-dim);line-height:1.55;flex:1;font-weight:400}
 .scan-card .scan-res{font-size:12px;color:var(--text-dim);font-family:var(--mono)}
 .scan-card .scan-actions{display:flex;gap:8px;align-items:center;margin-top:4px}
@@ -3170,26 +3868,17 @@ body.scan-dock-on .proxy-split{height:calc(100vh - 168px)}
 }
 /* Main */
 .main{margin-left:var(--sw);flex:1;min-width:0;padding:0 0 40px;max-width:calc(100vw - var(--sw))}
-.section{display:none;padding:16px 14px 20px;max-width:none;margin:0;width:100%;animation:fadeIn .25s ease}
+.section{display:none;padding:22px 26px 24px;max-width:none;margin:0;width:100%;animation:fadeIn .25s ease}
 .section.active{display:block}
 @keyframes fadeIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:translateY(0)}}
 .sec-hdr{margin-bottom:18px}
 .sec-hdr-inner{
   display:flex;align-items:flex-start;justify-content:space-between;gap:16px;
-  padding:20px 22px;background:var(--surface1);
-  border:1px solid var(--border);border-radius:var(--radius);
-  box-shadow:var(--shadow-sm);position:relative;overflow:hidden;
-}
-.sec-hdr-inner::before{
-  content:'';position:absolute;top:0;left:0;right:0;height:2px;
-  background:var(--accent);opacity:.85;
+  padding:0 0 14px;border-bottom:1px solid var(--border);
 }
 .sec-hdr h2{font-family:var(--display);font-size:22px;font-weight:650;letter-spacing:-.02em;color:var(--text);display:flex;align-items:center;gap:10px}
-.sec-hdr h2::before{content:'';width:3px;height:20px;background:var(--accent);border-radius:2px}
 .sec-sub{color:var(--text-dim);font-size:15px;margin-top:4px;font-weight:400;line-height:1.5}
-/* .export-btn-wrap is position:fixed at top-right; without this the floating
-   Export button sits directly on top of the section-header badge. */
-.sec-hdr-badge{margin-right:300px;flex-shrink:0}
+.sec-hdr-badge{flex-shrink:0}
 .target-code{
   background:var(--accent-glow);color:var(--accent2);padding:2px 7px;border-radius:6px;
   font-family:var(--mono);font-size:12.5px;border:1px solid var(--border2);
@@ -3200,7 +3889,6 @@ body.scan-dock-on .proxy-split{height:calc(100vh - 168px)}
   padding:18px 20px;box-shadow:var(--shadow-sm);position:relative;overflow:hidden;
   transition:border-color .2s, box-shadow .2s;
 }
-.panel:hover{border-color:var(--border2);box-shadow:var(--shadow)}
 .panel-header{display:flex;align-items:center;gap:10px;margin-bottom:12px}
 .panel-header h3{font-family:var(--display);font-size:13px;font-weight:600;color:var(--text);letter-spacing:-.2px}
 .panel-icon{width:28px;height:28px;border-radius:8px;display:flex;align-items:center;justify-content:center;font-size:14px;background:var(--accent-glow);border:1px solid var(--border2)}
@@ -3215,8 +3903,8 @@ body.scan-dock-on .proxy-split{height:calc(100vh - 168px)}
 .stat-card::before{
   content:'';position:absolute;top:0;left:0;right:0;height:2px;background:var(--accent);opacity:.9;
 }
-.stat-card:hover{transform:translateY(-2px);border-color:var(--accent);box-shadow:var(--shadow)}
-.stat-icon{font-size:18px;margin-bottom:6px;opacity:.9}
+.stat-card:hover{border-color:var(--border2)}
+.stat-icon{margin-bottom:6px;color:var(--muted)}
 .stat-val{font-family:var(--display);font-size:24px;font-weight:650;color:var(--text);line-height:1;letter-spacing:-.03em;font-variant-numeric:tabular-nums}
 .stat-lbl{font-size:12px;color:var(--muted);margin-top:6px;font-weight:600;text-transform:uppercase;letter-spacing:.04em}
 /* Timeline */
@@ -3412,45 +4100,134 @@ body.scan-dock-on .proxy-split{height:calc(100vh - 168px)}
 .estate-districts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
 @media(max-width:980px){.estate-districts{grid-template-columns:1fr 1fr}.estate{height:480px}}
 /* Risk gauge */
-.risk-gauge{display:flex;align-items:center;gap:16px;padding:14px;background:var(--surface2);border-radius:12px;border:1px solid var(--border);margin-bottom:14px}
-.risk-panel{background:var(--surface1);border-left:4px solid var(--border2);margin-bottom:16px}
-.risk-panel .risk-gauge-label div{color:var(--text-dim)}
-.risk-score-num{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);font-family:var(--display);font-weight:700;font-size:16px;color:var(--text)}
-.risk-ring-track{stroke:var(--border2)}
-.risk-ring{fill:none;stroke:currentColor;transition:stroke-dashoffset .6s ease}
-.risk-none{border-left-color:var(--green)}
-.risk-none .risk-gauge-label strong,.risk-none .risk-score-num,.risk-none .risk-ring{color:var(--green)}
-.risk-low{border-left-color:var(--accent-fill)}
-.risk-low .risk-gauge-label strong,.risk-low .risk-score-num,.risk-low .risk-ring{color:var(--accent2)}
-.risk-medium{border-left-color:var(--yellow)}
-.risk-medium .risk-gauge-label strong,.risk-medium .risk-score-num,.risk-medium .risk-ring{color:var(--yellow)}
-.risk-high{border-left-color:var(--orange)}
-.risk-high .risk-gauge-label strong,.risk-high .risk-score-num,.risk-high .risk-ring{color:var(--orange)}
-.risk-critical{border-left-color:var(--red)}
-.risk-critical .risk-gauge-label strong,.risk-critical .risk-score-num,.risk-critical .risk-ring{color:var(--red)}
-.risk-gauge-circle{width:72px;height:72px;flex-shrink:0;position:relative}
-.risk-gauge-circle svg{transform:rotate(-90deg)}
-.risk-gauge-label{flex:1}
-.risk-gauge-label strong{font-family:var(--display);font-size:15px}
-.risk-pct{font-family:var(--mono);font-size:11px;color:var(--muted)}
+/* Risk strip */
+.risk-strip{display:grid;grid-template-columns:230px 1fr;gap:28px;align-items:center;margin-bottom:16px;border-left:4px solid var(--border2)}
+.rs-k{font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+.rs-v{font-family:var(--display);font-size:30px;font-weight:700;letter-spacing:-.02em;margin-top:2px;color:var(--text);line-height:1.1}
+.rs-sub{font-size:12.5px;color:var(--muted);margin-top:4px}
+.rs-bar{display:flex;height:10px;border-radius:999px;overflow:hidden;background:var(--surface3)}
+.rs-bar span{display:block;height:100%}
+.rs-bar span+span{border-left:2px solid var(--surface1)}
+.rs-legend{display:flex;flex-wrap:wrap;gap:6px 20px;margin-top:12px}
+.rs-item{display:inline-flex;align-items:center;gap:7px;font-size:12.5px;color:var(--text-dim);background:none;border:0;padding:2px 0;cursor:pointer;font-family:var(--sans)}
+.rs-item:hover:not(:disabled){color:var(--text);text-decoration:underline}
+.rs-item i{width:9px;height:9px;border-radius:2px;display:inline-block}
+.rs-item b{font-family:var(--mono);font-weight:600;color:var(--text)}
+.rs-item.zero{opacity:.45;cursor:default}
+.rs-note{font-size:12px;color:var(--muted);margin-top:10px}
+.fill-critical{background:var(--sev-critical-fill)}.fill-high{background:var(--sev-high-fill)}
+.fill-medium{background:var(--sev-medium-fill)}.fill-low{background:var(--sev-low-fill)}.fill-info{background:var(--sev-info-fill)}
+.lvl-critical{border-left-color:var(--sev-critical-fill)}.lvl-critical .rs-v{color:var(--sev-critical)}
+.lvl-high{border-left-color:var(--sev-high-fill)}.lvl-high .rs-v{color:var(--sev-high)}
+.lvl-medium{border-left-color:var(--sev-medium-fill)}.lvl-medium .rs-v{color:var(--sev-medium)}
+.lvl-low{border-left-color:var(--sev-low-fill)}.lvl-low .rs-v{color:var(--sev-low)}
+.lvl-none{border-left-color:var(--sev-ok-bd)}.lvl-none .rs-v{color:var(--sev-ok)}
+/* Severity chip */
+.sev{font-family:var(--sans);display:inline-flex;align-items:center;gap:6px;padding:2px 9px;border-radius:999px;font-size:11px;font-weight:700;letter-spacing:.03em;white-space:nowrap;border:1px solid transparent;line-height:1.6;vertical-align:middle}
+.sev::before{content:'';width:6px;height:6px;border-radius:50%;background:currentColor;flex-shrink:0}
+.sev-critical{color:var(--sev-critical);background:var(--sev-critical-bg);border-color:var(--sev-critical-bd)}
+.sev-high{color:var(--sev-high);background:var(--sev-high-bg);border-color:var(--sev-high-bd)}
+.sev-medium{color:var(--sev-medium);background:var(--sev-medium-bg);border-color:var(--sev-medium-bd)}
+.sev-low{color:var(--sev-low);background:var(--sev-low-bg);border-color:var(--sev-low-bd)}
+.sev-info{color:var(--sev-info);background:var(--sev-info-bg);border-color:var(--sev-info-bd)}
+.sev-ok{color:var(--sev-ok);background:var(--sev-ok-bg);border-color:var(--sev-ok-bd)}
+/* Metric strip */
+.metric-strip{display:flex;flex-wrap:wrap;background:var(--surface1);border:1px solid var(--border);border-radius:var(--radius);overflow:hidden}
+.metric{flex:1 1 96px;padding:14px 16px;border-right:1px solid var(--border);border-bottom:1px solid var(--border);margin:0 -1px -1px 0;cursor:pointer;transition:background .12s}
+.metric:hover{background:var(--surface2)}
+.metric-v{font-family:var(--display);font-size:22px;font-weight:650;color:var(--text);font-variant-numeric:tabular-nums;line-height:1.1}
+.metric-l{font-size:11px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--muted);margin-top:5px}
+.metric.zero .metric-v{color:var(--muted2);opacity:.5}
+.metric.zero .metric-l{opacity:.7}
+/* Findings */
+.panel-flush{padding:0}
+.panel-flush>.panel-header{padding:14px 18px 0;margin-bottom:6px}
+.panel-meta{margin-left:auto;color:var(--muted);font-size:12px}
+.panel-foot{padding:10px 18px;border-top:1px solid var(--border);font-size:12.5px}
+.panel-foot a{cursor:pointer;color:var(--accent2);font-weight:600}
+.ftable-wrap{overflow-x:auto}
+.ftable{width:100%;border-collapse:collapse;font-size:13px;font-family:var(--sans)}
+.ftable th{text-align:left;font-size:11px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--muted);padding:9px 18px;border-bottom:1px solid var(--border);background:transparent}
+.ftable td{padding:11px 18px;border-bottom:1px solid var(--border);vertical-align:middle}
+.ftable tbody tr{cursor:pointer;transition:background .12s}
+.ftable tbody tr:hover,.ftable tbody tr:focus{background:var(--surface2);outline:none}
+.ftable tbody tr:last-child td{border-bottom:0}
+.f-title{color:var(--text);font-weight:600;word-break:break-word}
+.f-kind{color:var(--muted);font-size:12px;margin-top:2px}
+.f-where{font-family:var(--mono);font-size:12px;color:var(--text-dim);max-width:560px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.f-where-m{display:none}
+.f-count{display:inline-block;color:var(--muted);font-size:11.5px;margin-top:3px}
+.fbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:14px}
+.fchip{border:1px solid var(--border2);background:var(--surface1);color:var(--text-dim);border-radius:999px;padding:5px 12px;font-size:12.5px;font-weight:600;cursor:pointer;display:inline-flex;gap:6px;align-items:center;font-family:var(--sans)}
+.fchip b{font-family:var(--mono);font-weight:600;color:var(--muted)}
+.fchip.on{background:var(--accent-fill);border-color:var(--accent-fill);color:#fff}
+.fchip.on b{color:#fff}
+.fchip:disabled{opacity:.4;cursor:default}
+.fbar-sep{width:1px;height:20px;background:var(--border)}
+.fsel{background:var(--surface1);border:1px solid var(--border2);color:var(--text);border-radius:9px;padding:6px 10px;font-size:12.5px;font-family:var(--sans)}
+.fbar .vs-search{margin-left:auto;max-width:280px}
+.fd-none{padding:18px;color:var(--muted);font-size:13px;text-align:center}
+/* Finding drawer */
+.drawer-scrim{position:fixed;inset:0;background:rgba(0,0,0,.35);z-index:140;opacity:0;pointer-events:none;transition:opacity .2s}
+.drawer-scrim.show{opacity:1;pointer-events:auto}
+.drawer{position:fixed;top:0;right:0;height:100vh;width:min(580px,100vw);background:var(--surface1);border-left:1px solid var(--border);box-shadow:-16px 0 40px rgba(0,0,0,.22);z-index:150;transform:translateX(102%);transition:transform .22s ease;display:flex;flex-direction:column;visibility:hidden}
+.drawer.open{transform:none;visibility:visible}
+.drawer-hd{display:flex;align-items:center;gap:10px;padding:14px 20px;border-bottom:1px solid var(--border)}
+.drawer-bd{padding:20px;overflow:auto;flex:1}
+.drawer h3{font-family:var(--display);font-size:19px;font-weight:650;color:var(--text);line-height:1.3;word-break:break-word}
+.fd-label{font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);margin:18px 0 6px}
+.fd-box{display:flex;gap:8px;align-items:flex-start;font-family:var(--mono);font-size:12px;background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:10px 12px;color:var(--text)}
+.fd-box span{flex:1;word-break:break-all}
+.fd-kv{display:grid;grid-template-columns:150px 1fr;gap:9px 16px;font-size:13px}
+.fd-kv dt{color:var(--muted);font-weight:600}
+.fd-kv dd{color:var(--text-dim);word-break:break-word;white-space:pre-wrap}
+.fd-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:20px}
+.fd-actions a.btn-sm{text-decoration:none;display:inline-flex;align-items:center}
+/* Top bar */
+.topbar{position:sticky;top:0;z-index:95;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 26px;background:var(--bg);border-bottom:1px solid var(--border)}
+.tb-left{display:flex;align-items:center;gap:10px;min-width:0}
+.tb-crumb{font-weight:700;color:var(--text);font-size:14px;white-space:nowrap}
+.tb-sep{color:var(--muted2)}
+.tb-target{font-family:var(--mono);font-size:12.5px;color:var(--text-dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tb-ts{font-size:12px;color:var(--muted);white-space:nowrap}
+.tb-right{display:flex;align-items:center;gap:8px;flex-shrink:0}
+.tb-search{display:inline-flex;align-items:center;gap:8px;background:var(--surface1);border:1px solid var(--border2);color:var(--muted);border-radius:9px;padding:6px 10px;font-size:12.5px;cursor:pointer;font-family:var(--sans)}
+.tb-search:hover{color:var(--text)}
+.tb-search kbd{font-family:var(--mono);font-size:10.5px;border:1px solid var(--border2);border-radius:5px;padding:1px 5px;color:var(--muted)}
+.tb-export{position:relative}
+.theme-switch .theme-btn,.theme-switch .lang-btn{padding:6px 11px}
+@media(max-width:1100px){.tb-ts,.tb-search kbd,.tb-search span{display:none}}
+@media(max-width:900px){
+  .topbar{padding:10px 12px 10px 62px}
+  .section{padding:18px 14px 20px}
+  .risk-strip{grid-template-columns:1fr;gap:14px}
+  .f-where{max-width:220px}
+  .fbar .vs-search{margin-left:0;max-width:none;flex:1 1 100%}
+}
+@media(max-width:700px){
+  .ftable th:nth-child(3),.ftable td:nth-child(3){display:none}
+  .ftable td,.ftable th{padding:10px 12px}
+  .ftable th:first-child{width:auto!important}
+  .f-where-m{display:block;max-width:none;white-space:normal;word-break:break-all;margin-top:4px}
+}
+@media(max-width:600px){.tb-sep,.tb-target,.tb-state{display:none}}
 /* Export dropdown */
-.export-btn-wrap{position:fixed;top:16px;right:16px;z-index:90;display:flex;align-items:center;gap:8px}
 .theme-switch{display:flex;border:1px solid var(--border2);border-radius:10px;overflow:hidden;background:var(--surface1)}
-.theme-btn{
+.theme-btn,.lang-btn{
   background:transparent;border:0;color:var(--text);padding:8px 12px;
   font-size:12.5px;font-weight:700;cursor:pointer;font-family:var(--sans);
 }
-.theme-btn.on{background:var(--accent-fill);color:#fff}
-.theme-btn:hover:not(.on){background:var(--surface3)}
+.theme-btn.on,.lang-btn.on{background:var(--accent-fill);color:#fff}
+.theme-btn:hover:not(.on),.lang-btn:hover:not(.on){background:var(--surface3)}
 .export-btn{
-  display:flex;align-items:center;gap:8px;
+  display:flex;align-items:center;gap:7px;
   background:var(--accent-fill);color:#fff;
-  border:none;padding:9px 14px;border-radius:10px;font-size:14px;font-weight:650;
-  cursor:pointer;box-shadow:0 4px 14px var(--accent-glow);transition:transform .18s,box-shadow .18s;
+  border:none;padding:8px 13px;border-radius:9px;font-size:13px;font-weight:650;
+  cursor:pointer;font-family:var(--sans);
 }
-.export-btn:hover{transform:translateY(-1px);box-shadow:0 6px 18px var(--accent-glow)}
+.export-btn:hover{filter:brightness(1.08)}
 .export-dropdown{
-  position:fixed;top:56px;right:16px;background:var(--surface1);border:1px solid var(--border);
+  position:absolute;top:calc(100% + 6px);right:0;background:var(--surface1);border:1px solid var(--border);
   border-radius:12px;box-shadow:var(--shadow);padding:6px;min-width:240px;display:none;z-index:90;
 }
 .export-dropdown.open{display:block;animation:fadeIn .18s ease}
@@ -3468,7 +4245,7 @@ body.scan-dock-on .proxy-split{height:calc(100vh - 168px)}
 }
 /* Mobile menu toggle (hamburger) + scrim */
 .sb-toggle{
-  display:none;position:fixed;top:14px;left:14px;z-index:110;
+  display:none;position:fixed;top:8px;left:12px;z-index:110;
   width:38px;height:38px;align-items:center;justify-content:center;
   background:var(--surface1);border:1px solid var(--border2);border-radius:10px;color:var(--text);
   cursor:pointer;box-shadow:0 4px 18px rgba(0,0,0,.4);
@@ -3484,17 +4261,106 @@ body.scan-dock-on .proxy-split{height:calc(100vh - 168px)}
   .sb-scrim{display:block}
   .sidebar{transform:translateX(-100%);transition:transform .25s;z-index:101}
   .sidebar.open{transform:translateX(0)}
-  .main{margin-left:0;max-width:100vw;padding-top:52px}
+  .main{margin-left:0;max-width:100vw}
   .two-col{grid-template-columns:1fr}
   .stat-grid{grid-template-columns:repeat(2,1fr)}
-  .export-btn-wrap{top:10px;right:10px}
-  /* the button moves up into its own strip here, so drop the reserved gap */
-  .sec-hdr-badge{margin-right:0}
 }
+
+/* ── v10: tones, document, triage ─────────────────────────────────────── */
+.tone-red{--accent:var(--sev-critical-fill);--tone-fg:var(--sev-critical);--tone-bg:var(--sev-critical-bg);--tone-bd:var(--sev-critical-bd)}
+.tone-orange{--accent:var(--sev-high-fill);--tone-fg:var(--sev-high);--tone-bg:var(--sev-high-bg);--tone-bd:var(--sev-high-bd)}
+.tone-yellow{--accent:var(--sev-medium-fill);--tone-fg:var(--sev-medium);--tone-bg:var(--sev-medium-bg);--tone-bd:var(--sev-medium-bd)}
+.tone-blue,.tone-cyan,.tone-purple{--accent:var(--sev-low-fill);--tone-fg:var(--sev-low);--tone-bg:var(--sev-low-bg);--tone-bd:var(--sev-low-bd)}
+.tone-green{--accent:var(--sev-ok);--tone-fg:var(--sev-ok);--tone-bg:var(--sev-ok-bg);--tone-bd:var(--sev-ok-bd)}
+.tone-gray{--accent:var(--sev-info-fill);--tone-fg:var(--sev-info);--tone-bg:var(--sev-info-bg);--tone-bd:var(--sev-info-bd)}
+.badge{display:inline-block;padding:1px 8px;border-radius:4px;font-size:11px;font-weight:600;letter-spacing:.02em;
+  white-space:nowrap;color:var(--tone-fg);background:var(--tone-bg);border:1px solid var(--tone-bd)}
+.st{display:inline-block;padding:1px 7px;border-radius:4px;font-size:11.5px;font-weight:600;white-space:nowrap;
+  border:1px solid var(--sev-info-bd);background:var(--sev-info-bg);color:var(--sev-info)}
+.st-done{border-color:var(--sev-ok-bd);background:var(--sev-ok-bg);color:var(--sev-ok)}
+.st-failed,.st-tool_error{border-color:var(--sev-critical-bd);background:var(--sev-critical-bg);color:var(--sev-critical)}
+.st-partial,.st-running{border-color:var(--sev-medium-bd);background:var(--sev-medium-bg);color:var(--sev-medium)}
+.mono{font-family:var(--mono);font-size:12px}
+.wrap{word-break:break-all}
+.num{font-variant-numeric:tabular-nums;white-space:nowrap}
+.ftable tr.sub-row td{padding-top:0;color:var(--muted);font-size:12px;border-top:0}
+.ftable tbody tr:not(.clickable):not([data-fi]){cursor:default}
+.sec-actions{display:flex;gap:8px;align-items:center}
+.cti-sources{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:4px 0 14px;font-size:12.5px}
+#s-findings .fbar .vs-search{flex:1 1 180px;min-width:150px;width:auto}
+#s-findings .fbar .btn-sm{white-space:nowrap}
+.doc{background:var(--surface1);border:1px solid var(--border);border-radius:var(--radius);padding:36px 44px 40px;
+  max-width:1080px;box-shadow:var(--shadow-sm);color:var(--text);font-size:14.5px;line-height:1.6}
+.doc p{margin:0 0 10px;color:var(--text-dim)}
+.doc-head{border-bottom:2px solid var(--accent-fill);padding-bottom:18px;margin-bottom:8px}
+.doc-eyebrow{font-size:11.5px;font-weight:700;letter-spacing:.12em;text-transform:uppercase;color:var(--muted)}
+.doc-title{font-family:var(--display);font-size:28px;font-weight:700;letter-spacing:-.02em;margin:4px 0 16px;word-break:break-all}
+.doc-meta{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px 24px}
+.doc-meta dt,.doc-kv dt{font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+.doc-meta dd{font-weight:600;margin:2px 0 0}
+.doc-h{font-family:var(--display);font-size:15px;font-weight:700;color:var(--text);margin:26px 0 10px;
+  padding-bottom:6px;border-bottom:1px solid var(--border)}
+.doc-h1{font-family:var(--display);font-size:20px;font-weight:700;margin:0 0 14px}
+.doc-muted{color:var(--muted)!important}
+.doc-table{width:100%;border-collapse:collapse;font-size:13px;margin:6px 0 4px}
+.doc-table th{text-align:left;font-size:11px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--muted);
+  padding:7px 10px;border-bottom:1px solid var(--border2)}
+.doc-table td{padding:8px 10px;border-bottom:1px solid var(--border);vertical-align:top}
+.doc-table tr.clickable{cursor:pointer}
+.doc-table tr.clickable:hover{background:var(--surface2)}
+.sev-counts{width:auto}
+.sev-counts td{border:0;padding:6px 6px 6px 0}
+.sev-counts td.num{padding-right:22px;font-weight:700;font-size:15px}
+.doc-stats{display:flex;flex-wrap:wrap;gap:0;border:1px solid var(--border);border-radius:var(--radius-sm);margin:14px 0 4px}
+.doc-stat{flex:1 1 120px;padding:10px 14px;border-right:1px solid var(--border)}
+.doc-stat:last-child{border-right:0}
+.doc-stat b{display:block;font-size:19px;font-variant-numeric:tabular-nums}
+.doc-stat span{font-size:11.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;font-weight:600}
+.doc-recs{margin:4px 0 0 20px;padding:0}
+.doc-recs li{margin:0 0 10px}
+.doc-recs li p{margin:3px 0 0}
+.doc-kv{display:grid;grid-template-columns:170px 1fr;gap:6px 16px;margin:0}
+.doc-kv>div{display:contents}
+.doc-kv dd{margin:0;white-space:pre-wrap;word-break:break-word}
+.tri{display:inline-block;padding:1px 8px;border-radius:4px;font-size:11.5px;font-weight:600;white-space:nowrap;
+  border:1px solid var(--border2);color:var(--muted);background:var(--surface2)}
+.tri-confirmed{color:var(--sev-critical);border-color:var(--sev-critical-bd);background:var(--sev-critical-bg)}
+.tri-false_positive{color:var(--muted2);text-decoration:line-through}
+.tri-accepted{color:var(--sev-medium);border-color:var(--sev-medium-bd);background:var(--sev-medium-bg)}
+.tri-fixed{color:var(--sev-ok);border-color:var(--sev-ok-bd);background:var(--sev-ok-bg)}
+tr[data-tri-state="false_positive"] .f-title{opacity:.55;text-decoration:line-through}
+.fd-triage{display:grid;grid-template-columns:1fr;gap:8px;margin:6px 0 14px}
+.fd-triage select,.fd-triage textarea{font:inherit;font-size:13px;color:var(--text);background:var(--surface2);
+  border:1px solid var(--border2);border-radius:var(--radius-sm);padding:7px 9px}
+.fd-triage textarea{min-height:70px;resize:vertical}
+.fd-fix{background:var(--surface2);border:1px solid var(--border);border-left:3px solid var(--accent-fill);
+  border-radius:var(--radius-sm);padding:10px 12px;font-size:13px;line-height:1.55;margin:4px 0 14px}
+.fd-class{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 12px}
+.print-only{display:none}
+@page{size:A4;margin:16mm 14mm}
 @media print{
-  .sidebar,.export-btn-wrap,.export-dropdown,.tm-toolbar,.vs-toolbar,.sb-toggle,.sb-scrim{display:none!important}
-  .main{margin-left:0}
-  .section{display:block!important;page-break-inside:avoid}
+  html,body{background:#fff!important}
+  .sidebar,.topbar,.drawer,.drawer-scrim,.export-dropdown,.sb-toggle,.sb-scrim,.footer,#scan-dock,.cmdk-overlay,
+  .sec-hdr,.toast{display:none!important}
+  .main{margin-left:0!important;padding:0!important}
+  .section{display:none!important}
+  #s-summary{display:block!important;padding:0;animation:none!important;opacity:1!important;transform:none!important}
+  *{animation:none!important;transition:none!important}
+  .doc{border:0;box-shadow:none;padding:0;max-width:none;font-size:11pt}
+  .doc-table tr,.doc-recs li{break-inside:avoid}
+  .print-only{display:block!important;break-before:page}
+  .pf{break-inside:avoid;border:1px solid #d0d5dd;border-radius:6px;padding:12px 14px;margin:0 0 12px}
+  .pf header{display:flex;gap:8px;align-items:center;margin-bottom:4px}
+  .pf-n{font-weight:700;font-family:var(--mono)}
+  .pf-kind{color:#475467;font-size:10pt}
+  .pf-status{margin-left:auto;font-size:10pt;font-weight:600}
+  .pf h4{font-size:12pt;margin:2px 0 8px}
+  .pf .doc-kv{font-size:9.5pt}
+  .pf-fix{margin-top:8px;font-size:10pt}
+  .pf-fix p{margin:2px 0 0}
+  .pf-note{font-size:10pt;margin-top:6px;font-style:italic}
+  .pf.pf-hidden{display:none!important}
+  .sev{-webkit-print-color-adjust:exact;print-color-adjust:exact}
 }
 /* Command palette */
 .cmdk-overlay{position:fixed;inset:0;background:rgba(0,0,0,.45);backdrop-filter:blur(4px);display:none;z-index:200;align-items:flex-start;justify-content:center;padding-top:18vh}
@@ -3705,6 +4571,9 @@ function showSection(id, el) {
     });
   }
   history.replaceState(null,'','#'+id);
+  var crumb = document.getElementById('tb-crumb');
+  var h2 = sec && sec.querySelector('.sec-hdr h2');
+  if (crumb) crumb.textContent = h2 ? h2.textContent.trim() : id;
   if (id === 'scans') {
     if (_scanLive && !_scanUserStop) scanShowDock();
   } else {
@@ -3759,7 +4628,7 @@ function showThreatMapError(){
   wrap.dataset.errShown = '1';
   var msg = document.createElement('div');
   msg.style.cssText = 'position:absolute;inset:0;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:10px;color:var(--muted);font-size:13px;text-align:center;padding:24px';
-  msg.innerHTML = '<span style="font-size:26px">⚠️</span><span>Threat Map needs the d3.js library, which could not be loaded (no internet access from this browser).<br>Everything else in this report works fully offline.</span>';
+  msg.innerHTML = '<span style="font-size:26px">⚠️</span><span>Threat Map needs d3.js. vendor/d3-7.9.0.min.js was missing when this report was built, and the CDN copy could not be loaded.<br>Everything else in this report works offline.</span>';
   wrap.appendChild(msg);
 }
 function tab(btn, paneId){
@@ -3858,10 +4727,12 @@ function rxCopy(text, okMsg, onOk){
 // One-piece copy for a PoC field (URL+payload as a single string).
 function copyOne(btn){
   var v = btn.getAttribute('data-copy') || '';
-  var o = btn.textContent;
+  // Keep the label's own nodes, not its text: the report translator remembers
+  // the English of each node, so a restored label still follows TR/EN.
+  var o = Array.prototype.slice.call(btn.childNodes);
   rxCopy(v, 'PoC copied to clipboard', function(){
     btn.textContent = '✓ copied';
-    setTimeout(function(){ btn.textContent = o; }, 1400);
+    setTimeout(function(){ btn.replaceChildren.apply(btn, o); }, 1400);
   });
 }
 // Is this cell worth its own one-click copy button? URLs and hostnames always
@@ -3981,6 +4852,17 @@ function vtFilter(uid){
   d.filtered = q ? d.raw.filter(function(r){ var cells = d.rowClass ? r.slice(0,-1) : r; return cells.join(' ').toLowerCase().includes(q); }) : d.raw.slice();
   d.page=0; vtRender(uid);
 }
+var RX_CHIP_COL = /^(status|risk|severity)$/i;
+function rxChipClass(t){
+  var s = String(t || '').toLowerCase();
+  if (/^(critical|confirmed)/.test(s)) return 'critical';
+  if (/^(high|vulnerable|scanner verified)/.test(s)) return 'high';
+  if (/^(medium|reflected|unconfirmed|time ran out)/.test(s)) return 'medium';
+  if (/^low/.test(s)) return 'low';
+  if (/^clean/.test(s)) return 'ok';
+  if (/^(info|not started|same parameter)/.test(s)) return 'info';
+  return '';
+}
 function vtRender(uid){
   var d=window._VT && window._VT[uid]; if(!d) return;
   var body=document.getElementById(uid+'-body');
@@ -4014,7 +4896,9 @@ function vtRender(uid){
         wrap.appendChild(span); wrap.appendChild(btn);
         td.appendChild(wrap);
       } else {
-        td.textContent=c;
+        var chip = (RX_CHIP_COL.test(d.headers[ci] || '') && c) ? rxChipClass(c) : '';
+        if (chip){ var sp=document.createElement('span'); sp.className='sev sev-'+chip; sp.textContent=c; td.appendChild(sp); }
+        else td.textContent=c;
       }
       tr.appendChild(td);
     });
@@ -4209,12 +5093,219 @@ function initThreatMap(){
 }
 // Export + print
 function toggleExportMenu(){ document.getElementById('export-dropdown').classList.toggle('open'); }
+// ── Findings: filter + detail drawer ─────────────────────────────────────
+function fdChip(btn){
+  document.querySelectorAll('#s-findings .fchip').forEach(function(b){ b.classList.toggle('on', b === btn); });
+  fdFilter();
+}
+// The breadcrumb is a copy of the section heading: copy it again after TR/EN.
+document.addEventListener('rxlang', function(){
+  var crumb = document.getElementById('tb-crumb');
+  var h2 = document.querySelector('.section.active .sec-hdr h2');
+  if (crumb && h2) crumb.textContent = h2.textContent.trim();
+});
+function fdFilter(){
+  var on = document.querySelector('#s-findings .fchip.on');
+  var sev = on ? on.getAttribute('data-fsev') : 'all';
+  var kindEl = document.getElementById('fd-kind'), qEl = document.getElementById('fd-q');
+  var kind = kindEl ? kindEl.value : 'all';
+  var q = qEl ? qEl.value.trim().toLowerCase() : '';
+  var shown = 0;
+  document.querySelectorAll('#fd-body tr').forEach(function(tr){
+    var stEl = document.getElementById('fd-status'), st = stEl ? stEl.value : 'all';
+    var cur = tr.getAttribute('data-tri-state') || 'open';
+    var ok = (sev === 'all' || tr.getAttribute('data-sev') === sev) &&
+             (kind === 'all' || tr.getAttribute('data-kind') === kind) &&
+             (st === 'all' || (st.charAt(0) === '!' ? cur !== st.slice(1) : cur === st)) &&
+             (!q || tr.textContent.toLowerCase().indexOf(q) !== -1);
+    tr.style.display = ok ? '' : 'none';
+    if (ok) shown++;
+  });
+  var none = document.getElementById('fd-none'); if (none) none.hidden = shown > 0;
+}
+function fdShow(sev){
+  showSection('findings');
+  var chip = document.querySelector('#s-findings .fchip[data-fsev="' + sev + '"]');
+  if (chip && !chip.disabled) fdChip(chip);
+}
+function fdEl(tag, cls, text){
+  var el = document.createElement(tag);
+  if (cls) el.className = cls;
+  if (text != null) el.textContent = text;
+  return el;
+}
+function fdCopyBox(label, value){
+  var frag = document.createDocumentFragment();
+  frag.appendChild(fdEl('div', 'fd-label', label));
+  var box = fdEl('div', 'fd-box');
+  box.appendChild(fdEl('span', '', value));
+  var b = fdEl('button', 'btn-sm', 'Copy'); b.type = 'button';
+  b.onclick = function(){ rxCopy(value, 'Copied'); };
+  box.appendChild(b);
+  frag.appendChild(box);
+  return frag;
+}
+function fdOpen(i){
+  var f = (window._FINDINGS || [])[i]; if (!f) return;
+  var sevEl = document.getElementById('fd-sev');
+  sevEl.innerHTML = ''; sevEl.appendChild(fdEl('span', 'sev sev-' + f.sev, f.sev.toUpperCase()));
+  document.getElementById('fd-kind-l').textContent = f.kind_label + (f.count ? ' · ' + f.count : '');
+  var bd = document.getElementById('fd-bd'); bd.innerHTML = '';
+  bd.appendChild(fdEl('h3', '', f.title));
+  if (f.cwe || f.owasp){
+    var cls = fdEl('div', 'fd-class');
+    String(f.cwe || '').split(/,\s*/).filter(Boolean).forEach(function(c){ cls.appendChild(fdEl('span', 'badge tone-gray', c)); });
+    if (f.owasp) cls.appendChild(fdEl('span', 'badge tone-blue', 'OWASP ' + f.owasp));
+    bd.appendChild(cls);
+  }
+  if (f.url) bd.appendChild(fdCopyBox(f.kind === 'secret' ? 'File' : 'Where', f.url));
+  if (f.poc && f.poc !== f.url) bd.appendChild(fdCopyBox('PoC URL', f.poc));
+  bd.appendChild(fdEl('div', 'fd-label', 'Triage'));
+  var tri = fdEl('div', 'fd-triage'), t = trGet(f.id);
+  var sel = document.createElement('select');
+  TRIAGE.forEach(function(o){ var op = document.createElement('option'); op.value = o[0]; op.textContent = o[1];
+    if (o[0] === t.status) op.selected = true; sel.appendChild(op); });
+  var note = document.createElement('textarea'); note.placeholder = 'Analyst note (kept in this browser, included in exports)';
+  note.value = t.note || '';
+  sel.onchange = function(){ trSet(f.id, {status: sel.value}); };
+  note.oninput = function(){ trSet(f.id, {note: note.value}); };
+  tri.appendChild(sel); tri.appendChild(note); bd.appendChild(tri);
+  if (f.details && f.details.length){
+    bd.appendChild(fdEl('div', 'fd-label', 'Details'));
+    var dl = fdEl('dl', 'fd-kv');
+    f.details.forEach(function(kv){ dl.appendChild(fdEl('dt', '', kv[0])); dl.appendChild(fdEl('dd', '', kv[1])); });
+    bd.appendChild(dl);
+  }
+  if (f.remediation){
+    bd.appendChild(fdEl('div', 'fd-label', 'Remediation'));
+    bd.appendChild(fdEl('div', 'fd-fix', f.remediation));
+  }
+  var act = fdEl('div', 'fd-actions');
+  var target = f.poc || f.url;
+  if (/^https?:\/\//i.test(target)){
+    var open = fdEl('a', 'btn-sm', 'Open in browser');
+    open.href = target; open.target = '_blank'; open.rel = 'noopener noreferrer';
+    act.appendChild(open);
+    var rt = fdEl('button', 'btn-sm', 'Recheck'); rt.type = 'button';
+    rt.setAttribute('data-retest', target);
+    rt.onclick = function(){ rxRetest(rt); };
+    act.appendChild(rt);
+  }
+  var go = fdEl('button', 'btn-sm', 'Open ' + f.kind_label + ' section'); go.type = 'button';
+  go.onclick = function(){ fdClose(); showSection(f.section); };
+  act.appendChild(go);
+  bd.appendChild(act);
+  var dr = document.getElementById('fd-drawer');
+  dr.classList.add('open'); dr.setAttribute('aria-hidden', 'false');
+  document.getElementById('fd-scrim').classList.add('show');
+}
+function fdClose(){
+  var dr = document.getElementById('fd-drawer'); if (!dr) return;
+  dr.classList.remove('open'); dr.setAttribute('aria-hidden', 'true');
+  document.getElementById('fd-scrim').classList.remove('show');
+}
+// ── Triage: status + note per finding, stored per session in this browser ──
+var TRIAGE = [['open','Open'],['confirmed','Confirmed'],['false_positive','False positive'],['accepted','Risk accepted'],['fixed','Fixed']];
+var TRIAGE_LABEL = {}; TRIAGE.forEach(function(o){ TRIAGE_LABEL[o[0]] = o[1]; });
+function trKey(){ return 'reconx-triage:' + (document.body.getAttribute('data-session') || document.body.getAttribute('data-scan') || ''); }
+function trAll(){ try{ return JSON.parse(localStorage.getItem(trKey()) || '{}') || {}; }catch(e){ return {}; } }
+function trGet(id){ var t = trAll()[id] || {}; return {status: t.status || 'open', note: t.note || ''}; }
+function trSet(id, patch){
+  var all = trAll(), cur = all[id] || {};
+  Object.keys(patch).forEach(function(k){ cur[k] = patch[k]; });
+  cur.updated = new Date().toISOString();
+  if ((cur.status || 'open') === 'open' && !cur.note) delete all[id]; else all[id] = cur;
+  try{ localStorage.setItem(trKey(), JSON.stringify(all)); }catch(e){ toast('Browser storage is full or blocked — triage not saved', 'err'); }
+  trPaint();
+}
+function trPaint(){
+  var all = trAll();
+  document.querySelectorAll('[data-tri]').forEach(function(el){
+    var st = (all[el.getAttribute('data-tri')] || {}).status || 'open';
+    el.className = 'tri tri-' + st; el.textContent = TRIAGE_LABEL[st] || st;
+    var tr = el.closest('tr'); if (tr) tr.setAttribute('data-tri-state', st);
+  });
+  if (document.getElementById('fd-body')) fdFilter();
+}
+document.addEventListener('DOMContentLoaded', trPaint);
+// ── Findings exports (client side, so they carry the triage) ──────────────
+function fxRows(){
+  var all = trAll();
+  return (window._FINDINGS || []).map(function(f, i){
+    var t = all[f.id] || {}, det = {};
+    (f.details || []).forEach(function(kv){ det[kv[0]] = kv[1]; });
+    return {ref: 'F-' + String(i + 1).padStart(3, '0'), id: f.id, severity: f.sev, type: f.kind_label, title: f.title,
+            location: f.url, scope: f.count, poc: f.poc, cwe: f.cwe, owasp: f.owasp, remediation: f.remediation,
+            status: t.status || 'open', note: t.note || '', details: det};
+  });
+}
+function fxDownload(name, text, type){
+  var a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], {type: type}));
+  a.download = name; document.body.appendChild(a); a.click(); a.remove();
+}
+function fxBase(){
+  var t = (window._ASSESS && window._ASSESS.target) || document.body.getAttribute('data-scan') || 'target';
+  return 'reconx-' + t.replace(/[^A-Za-z0-9_.-]+/g, '_');
+}
+function fxExport(fmt){
+  var rows = fxRows(), A = window._ASSESS || {};
+  if (fmt === 'json'){
+    fxDownload(fxBase() + '-findings.json', JSON.stringify({tool: 'ReconX', target: A.target, generated: A.generated,
+      exported: new Date().toISOString(), overall_risk: A.level, findings: rows}, null, 2), 'application/json');
+  } else if (fmt === 'csv'){
+    var cols = ['ref','severity','status','type','title','location','scope','cwe','owasp','remediation','note'];
+    var q = function(v){ v = String(v == null ? '' : v); return /[",\n\r]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; };
+    fxDownload(fxBase() + '-findings.csv', '\ufeff' + [cols.join(',')].concat(rows.map(function(r){
+      return cols.map(function(c){ return q(r[c]); }).join(','); })).join('\r\n'), 'text/csv');
+  } else {
+    var keep = rows.filter(function(r){ return r.status !== 'false_positive'; });
+    var cnt = {critical:0, high:0, medium:0, low:0, info:0};
+    keep.forEach(function(r){ cnt[r.severity] = (cnt[r.severity] || 0) + 1; });
+    var T = window.rxT || function(x){ return x; };
+    var L = ['# ' + T('Security Assessment Report') + ' — ' + A.target, '', '- ' + T('Report generated:') + ' ' + A.generated,
+             A.started ? '- ' + T('Scan window:') + ' ' + A.started + ' – ' + A.ended : '', '- ' + T('Exported:') + ' ' + new Date().toISOString().slice(0, 16).replace('T', ' ') + ' UTC',
+             '- ' + T('False positives removed:') + ' ' + (rows.length - keep.length), '',
+             T('| Critical | High | Medium | Low | Info |'), '|---:|---:|---:|---:|---:|',
+             '| ' + [cnt.critical, cnt.high, cnt.medium, cnt.low, cnt.info].join(' | ') + ' |', '', '## ' + T('Findings'), ''];
+    keep.forEach(function(r){
+      L.push('### ' + r.ref + ' · [' + T(r.severity.toUpperCase()) + '] ' + T(r.title), '');
+      L.push('- **' + T('Status:') + '** ' + T(TRIAGE_LABEL[r.status] || r.status));
+      if (r.location || r.scope) L.push('- **' + T('Location:') + '** `' + (r.location || r.scope) + '`');
+      if (r.poc && r.poc !== r.location) L.push('- **' + T('Proof of concept:') + '** `' + r.poc + '`');
+      var cl = [r.cwe, T(r.owasp || '')].filter(Boolean).join(' · '); if (cl) L.push('- **' + T('Classification:') + '** ' + cl);
+      Object.keys(r.details).forEach(function(k){
+        var v = String(r.details[k]);
+        if (v.indexOf('\n') >= 0) L.push('- **' + T(k) + ':**', '', '  ```', v.split('\n').map(function(x){ return '  ' + x; }).join('\n'), '  ```');
+        else L.push('- **' + T(k) + ':** ' + v);
+      });
+      if (r.remediation) L.push('', '**' + T('Remediation.') + '** ' + T(r.remediation));
+      if (r.note) L.push('', '**' + T('Analyst note.') + '** ' + r.note);
+      L.push('');
+    });
+    fxDownload(fxBase() + '-report.md', L.filter(function(x, i){ return x !== '' || L[i - 1] !== ''; }).join('\n'), 'text/markdown');
+  }
+  var dd = document.getElementById('export-dropdown'); if (dd) dd.classList.remove('open');
+  toast('Export ready', 'ok');
+}
+function prPrepare(){
+  var all = trAll();
+  document.querySelectorAll('#print-findings .pf').forEach(function(card){
+    var t = all[card.getAttribute('data-fid')] || {}, st = t.status || 'open';
+    card.classList.toggle('pf-hidden', st === 'false_positive');
+    var s = card.querySelector('.pf-status'); if (s) s.textContent = st === 'open' ? '' : (TRIAGE_LABEL[st] || st);
+    var n = card.querySelector('.pf-note'); if (n) n.textContent = t.note ? 'Analyst note: ' + t.note : '';
+  });
+}
+window.addEventListener('beforeprint', prPrepare);
 function exportFullHTML(){
+  var lang = window.rxLang ? rxLang() : 'en';
+  if (lang !== 'en') rxSetLang('en', true);
   var blob=new Blob([document.documentElement.outerHTML],{type:'text/html'});
+  if (lang !== 'en') rxSetLang(lang, true);
   var a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download='reconx-report.html'; a.click();
   toast('Report exported','ok');
 }
-function printReport(){ window.print(); }
+function printReport(){ prPrepare(); window.print(); }
 function setReportTheme(mode){
   if(mode!=='dark') mode='light';
   document.documentElement.setAttribute('data-theme', mode);
@@ -4225,12 +5316,12 @@ function setReportTheme(mode){
   });
 }
 (function(){
-  var mode='dark';
+  var mode='light';
   try{ var saved=localStorage.getItem('reconx-report-theme'); if(saved==='dark'||saved==='light') mode=saved; }catch(e){}
   setReportTheme(mode);
 })();
 window.addEventListener('beforeprint', function(){
-  document.documentElement.dataset.themePrint = document.documentElement.getAttribute('data-theme') || 'dark';
+  document.documentElement.dataset.themePrint = document.documentElement.getAttribute('data-theme') || 'light';
   document.documentElement.setAttribute('data-theme','light');
 });
 window.addEventListener('afterprint', function(){
@@ -4251,22 +5342,26 @@ document.addEventListener('click',function(e){
 });
 // Command palette (Ctrl+K / /)
 (function(){
+  var ICO_SEARCH='<svg class="ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>';
   var sections=[
-    {id:'overview', label:'Dashboard', icon:'🏠'},
-    {id:'sitemap', label:'Site Map', icon:'🧭'},
-    {id:'threatmap', label:'Threat Map', icon:'🗺️'},
-    {id:'recon', label:'Reconnaissance', icon:'🔍'},
-    {id:'subdomains', label:'Subdomains', icon:'🌐'},
-    {id:'alive', label:'Alive Hosts', icon:'💻'},
-    {id:'urls', label:'All URLs', icon:'🔗'},
-    {id:'params', label:'Parameters', icon:'⚙️'},
-    {id:'categorised', label:'Categorised', icon:'📂'},
-    {id:'nuclei', label:'Templates', icon:'🧨'},
-    {id:'xss', label:'XSS', icon:'💥'},
-    {id:'extra', label:'Extra Checks', icon:'🛡️'},
-    {id:'js', label:'JS Secrets', icon:'🔑'},
-    {id:'tech', label:'Tech Priority', icon:'⚙️'},
-    {id:'api', label:'API Discovery', icon:'⚡'},
+    {id:'overview', label:'Dashboard'},
+    {id:'findings', label:'Findings'},
+    {id:'scans', label:'Scan Center'},
+    {id:'openredirect', label:'Open Redirect'},
+    {id:'sitemap', label:'Site Map'},
+    {id:'threatmap', label:'Threat Map'},
+    {id:'recon', label:'Reconnaissance'},
+    {id:'subdomains', label:'Subdomains'},
+    {id:'alive', label:'Alive Hosts'},
+    {id:'urls', label:'All URLs'},
+    {id:'params', label:'Parameters'},
+    {id:'categorised', label:'Categorised'},
+    {id:'nuclei', label:'Templates'},
+    {id:'xss', label:'XSS'},
+    {id:'extra', label:'Extra Checks'},
+    {id:'js', label:'JS Secrets'},
+    {id:'tech', label:'Tech Priority'},
+    {id:'api', label:'API Discovery'},
   ];
   function openPalette(){
     var ov=document.getElementById('cmdk-overlay');
@@ -4285,6 +5380,7 @@ document.addEventListener('click',function(e){
     var inp=document.getElementById('cmdk-input'); inp.value=''; inp.focus(); renderList();
   }
   function closePalette(){ var ov=document.getElementById('cmdk-overlay'); if(ov) ov.classList.remove('open'); }
+  window.rxOpenPalette = openPalette;
   // v8.1: sadece bolum isimlerini degil, tablolarda zaten bellekte duran
   // gercek bulgu/host verisini de arar (URL, isim, sonuc metni). Sekmeli
   // (tab icindeki) tablolar kasten disarida birakildi — o pane aktif olmadan
@@ -4336,14 +5432,15 @@ document.addEventListener('click',function(e){
     var first=true;
     sections.filter(function(s){ return !q || s.label.toLowerCase().includes(q) || s.id.includes(q); }).forEach(function(s){
       var div=document.createElement('div'); div.className='cmdk-item'+(first?' active':''); first=false;
-      div.innerHTML='<span>'+s.icon+'</span> '+s.label+' <span style="margin-left:auto;color:var(--muted);font-family:var(--mono);font-size:11px">'+s.id+'</span>';
+      var nav=document.querySelector('.nav-a[data-sid=\"'+s.id+'\"] .nav-ico');
+      div.innerHTML='<span class="nav-ico">'+(nav?nav.innerHTML:'')+'</span> '+s.label+' <span style="margin-left:auto;color:var(--muted);font-family:var(--mono);font-size:11px">'+s.id+'</span>';
       div.onclick=function(){ closePalette(); var el=document.querySelector('.nav-a[data-sid=\"'+s.id+'\"]'); showSection(s.id, el); };
       list.appendChild(div);
     });
     searchAllData(q).forEach(function(m){
       var div=document.createElement('div'); div.className='cmdk-item'+(first?' active':''); first=false;
-      div.innerHTML='<span>🔎</span> <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+
-        m.text.replace(/</g,'&lt;')+'</span> <span style="margin-left:auto;color:var(--muted);font-family:var(--mono);font-size:11px;flex-shrink:0">'+m.sid+'</span>';
+      div.innerHTML='<span class="nav-ico">'+ICO_SEARCH+'</span> <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+
+        tmEsc(m.text)+'</span> <span style="margin-left:auto;color:var(--muted);font-family:var(--mono);font-size:11px;flex-shrink:0">'+m.sid+'</span>';
       div.onclick=function(){ jumpToMatch(m, qRaw); };
       list.appendChild(div);
     });
@@ -4356,7 +5453,7 @@ document.addEventListener('click',function(e){
   document.addEventListener('keydown',function(e){
     if((e.ctrlKey||e.metaKey) && e.key.toLowerCase()==='k'){ e.preventDefault(); openPalette(); }
     else if(e.key==='/' && !e.ctrlKey && !e.metaKey && e.target.tagName!=='INPUT'){ e.preventDefault(); openPalette(); }
-    else if(e.key==='Escape'){ closePalette(); document.getElementById('export-dropdown')?.classList.remove('open'); closeSidebar(); }
+    else if(e.key==='Escape'){ closePalette(); fdClose(); document.getElementById('export-dropdown')?.classList.remove('open'); closeSidebar(); }
   });
 })();
 // Auto init virtual scroll + alive
@@ -4416,8 +5513,8 @@ function aiEl(tag, cls, text){
 function aiCopy(btn, text){
   try {
     navigator.clipboard.writeText(text);
-    var old = btn.textContent; btn.textContent = 'copied';
-    setTimeout(function(){ btn.textContent = old; }, 1200);
+    var old = Array.prototype.slice.call(btn.childNodes); btn.textContent = 'copied';
+    setTimeout(function(){ btn.replaceChildren.apply(btn, old); }, 1200);
   } catch(e) { /* clipboard blocked (file://, no permission) — nothing to do */ }
 }
 
@@ -4770,13 +5867,17 @@ function aiPost(body, label){
   });
 }
 
+// The analysis is written in the report's current language (TR / EN).
+function aiLang(){ return window.rxLang ? rxLang() : 'en'; }
 function aiRun(refresh){
-  // A cached result comes straight back; anything that really runs is streamed.
-  if (!refresh && window.__RECONX_AI_RESULT && Object.keys(window.__RECONX_AI_RESULT).length){
-    aiPost({refresh:false}, 'loading');
+  // A cached result in this language comes straight back; anything that
+  // really runs is streamed.
+  var c = window.__RECONX_AI_RESULT;
+  if (!refresh && c && Object.keys(c).length && (c.lang || 'en') === aiLang()){
+    aiPost({refresh:false, lang:aiLang()}, 'loading');
     return;
   }
-  aiStream({refresh:true}, refresh ? 're-analysing' : 'analysing');
+  aiStream({refresh:true, lang:aiLang()}, refresh ? 're-analysing' : 'analysing');
 }
 
 function aiAsk(){
@@ -4784,7 +5885,7 @@ function aiAsk(){
   if (!inp || !inp.value.trim()) return;
   var q = inp.value.trim();
   inp.value = '';
-  aiStream({question: q}, 'thinking');
+  aiStream({question: q, lang: aiLang()}, 'thinking');
 }
 
 document.addEventListener('DOMContentLoaded', function(){
@@ -4800,7 +5901,7 @@ document.addEventListener('DOMContentLoaded', function(){
     aiRender(cached);
     if (re && live) re.hidden = false;
     if (ask && live) ask.hidden = false;
-    if (run) run.textContent = live ? '✨ Run AI Analysis again' : '✨ Run AI Analysis';
+    if (run) run.textContent = live ? 'Run AI Analysis again' : 'Run AI Analysis';
   }
   if (!live){
     if (run) run.disabled = true;
@@ -4819,7 +5920,7 @@ function rxRetest(btn){
     btn.textContent = 'open via bridge';
     return;
   }
-  var old = btn.textContent;
+  var old = Array.prototype.slice.call(btn.childNodes);
   btn.disabled = true;
   btn.textContent = '…';
   fetch(br.base + '/api/retest', {
@@ -4832,7 +5933,7 @@ function rxRetest(btn){
       if (!res.ok){ btn.textContent = res.j.error || 'failed'; return; }
       var loc = res.j.location ? (' → ' + res.j.location) : '';
       btn.textContent = 'HTTP ' + res.j.status + loc;
-    }).catch(function(){ btn.disabled = false; btn.textContent = old; });
+    }).catch(function(){ btn.disabled = false; btn.replaceChildren.apply(btn, old); });
 }
 function scanFocus(t){
   showSection('scans');
@@ -4985,6 +6086,17 @@ function scanTailStop(){
   _scanFollow = false;
   if (_scanTail){ clearTimeout(_scanTail); _scanTail = null; }
 }
+function scanBody(t){
+  var body = {type: t};
+  if (t === 'zap'){
+    var g = function(id){ var el = document.getElementById(id); return el ? el.value.trim() : ''; };
+    var auth = {user: g('zap-user'), password: (document.getElementById('zap-pass') || {}).value || '',
+                login_url: g('zap-login'), cookie: g('zap-cookie')};
+    if (auth.user || auth.cookie) body.auth = auth;
+    var pw = document.getElementById('zap-pass'); if (pw) pw.value = '';
+  }
+  return body;
+}
 function scanStart(t){
   var br = scanBridge();
   if (!br){ alert('This report is open as a static file.\\nRun scans by opening it through the local bridge:\\n\\n  python3 reconx_ai.py serve <session-dir>'); return; }
@@ -5004,7 +6116,7 @@ function scanStart(t){
   scanBusy(t, true); scanBadge(t, '…', 'cnt-blue');
   fetch(br.base + '/api/scan/start', {
     method:'POST', headers:{'Content-Type':'application/json','X-ReconX-Token': br.token},
-    body: JSON.stringify({type: t}),
+    body: JSON.stringify(scanBody(t)),
     signal: _scanAbort ? _scanAbort.signal : undefined
   }).then(function(r){
     if (!r.ok) return r.json().then(function(j){ throw new Error(j.error || ('HTTP ' + r.status)); });
@@ -5282,11 +6394,19 @@ SCAN_UI = [
      "Dangling-CNAME takeover check across the discovered subdomains."),
     ("bucket",       "🪣", "Cloud Bucket",        "stage12", "bucket_public",
      "cloud_enum tries the target name on AWS S3, Azure and Google Cloud. Open listings are recorded. Nothing is uploaded."),
+    ("posture",      "🛡️", "Security Posture",    "stage16", "issues",
+     "Runs during recon: security headers, cookie flags, TLS certificate and protocols, SPF and DMARC."),
+    ("cti",          "eye", "Threat Intelligence", "stage17", "issues",
+     "Runs during recon: Shodan InternetDB, ASN, OTX, urlscan.io, RDAP; VirusTotal and URLhaus with a key."),
+    ("zap",          "crosshair", "ZAP Active Scan", "stage18", "alerts",
+     "OWASP ZAP spider, passive and active rules (SQL injection, XSS, path traversal, command "
+     "injection and more) over the recon corpus. With credentials, ZAP finds the login form, "
+     "signs in and tests the pages behind it."),
 ]
 # scans whose full findings live in their own report section (link "View details")
 _SCAN_SECTION = {"js": "js", "api": "api", "xss": "xss", "nuclei": "nuclei",
-                 "openredirect": "openredirect",
-                 "cors": "extra", "takeover": "extra", "bucket": "extra"}
+                 "openredirect": "openredirect", "posture": "posture", "cti": "cti",
+                 "zap": "zap", "cors": "extra", "takeover": "extra", "bucket": "extra"}
 
 
 def _parse_network(d: Path) -> dict:
@@ -5346,20 +6466,6 @@ def _scan_badge_attrs(st: dict):
     return (str(n), "cnt-red") if n else ("✓", "cnt-green")
 
 
-def _scan_sidebar(scan_map: dict) -> str:
-    items = ['<div class="nav-grp"><div class="nav-lbl">More scans</div>',
-             '  <a class="nav-a" data-sid="scans" onclick="showSection(\'scans\',this)">'
-             '<span class="nav-ico">🎯</span>Scan Center</a>']
-    for t, icon, label, *_ in SCAN_UI:
-        txt, cls = _scan_badge_attrs(scan_map.get(t, {}))
-        items.append(
-            f'  <a class="nav-a" data-scan="{t}" onclick="scanFocus(\'{t}\')">'
-            f'<span class="nav-ico">{icon}</span>{_e(label)}'
-            f'<span class="nav-cnt {cls}" id="sbadge-{t}">{txt}</span></a>')
-    items.append('</div>')
-    return "\n".join(items)
-
-
 def _network_table(network: dict) -> str:
     hosts = [h for h in (network.get("hosts") or []) if h.get("ports")]
     if not hosts:
@@ -5370,14 +6476,12 @@ def _network_table(network: dict) -> str:
             svc = " ".join(x for x in (pt.get("service", ""), pt.get("product", ""),
                                        pt.get("version", "")) if x) or "—"
             rows.append(
-                f'<tr><td style="font-family:var(--mono);color:var(--text)">{_e(h.get("host",""))}</td>'
-                f'<td style="font-family:var(--mono);color:var(--accent2,#8ab4ff)">{pt.get("port","")}/{_e(pt.get("proto","tcp"))}</td>'
-                f'<td style="color:var(--text-dim)">{_e(svc)}</td></tr>')
+                f'<tr><td class="mono">{_e(h.get("host",""))}</td>'
+                f'<td class="mono num">{_e(pt.get("port",""))}/{_e(pt.get("proto","tcp"))}</td>'
+                f'<td class="wrap">{_e(svc)}</td></tr>')
     return (
-        '<div style="overflow:auto;margin-top:10px"><table style="width:100%;border-collapse:collapse;font-size:12px">'
-        '<thead><tr style="text-align:left;color:var(--muted)">'
-        '<th style="padding:6px 10px">Host</th><th style="padding:6px 10px">Port</th>'
-        '<th style="padding:6px 10px">Service / Version</th></tr></thead>'
+        '<div style="overflow:auto;margin-top:10px"><table class="doc-table">'
+        '<thead><tr><th>Host</th><th>Port</th><th>Service / Version</th></tr></thead>'
         f'<tbody>{"".join(rows)}</tbody></table></div>')
 
 
@@ -5431,7 +6535,7 @@ def _section_openredirect(oredir: dict) -> str:
                 f'<td style="padding:8px 10px;font-family:var(--mono);color:var(--text);word-break:break-all">{_e(f.get("url",""))}</td>'
                 f'<td style="padding:8px 10px;font-family:var(--mono);color:var(--accent2,#8ab4ff)">{_e(f.get("param",""))}</td>'
                 f'<td style="padding:8px 10px;font-family:var(--mono);color:#9f1239;word-break:break-all">{_e(f.get("location","")[:160])}</td>'
-                f'<td style="padding:8px 10px;font-family:var(--mono);color:var(--text-dim)">{f.get("status","")}</td>'
+                f'<td style="padding:8px 10px;font-family:var(--mono);color:var(--text-dim)">{_e(f.get("status",""))}</td>'
                 f'<td style="padding:8px 10px"><button class="btn-sm" onclick="copyOne(this)" '
                 f'data-copy="{_e(poc)}">Copy PoC</button> {_retest_btn(poc)}</td>'
                 '</tr>')
@@ -5461,6 +6565,24 @@ def _section_openredirect(oredir: dict) -> str:
             f'</div></div></div>{body}</div>')
 
 
+# Credentials for the ZAP run. Sent once to the local bridge with the start
+# request and handed to ZAP as environment variables; never stored by the
+# report, the bridge or the session.
+_ZAP_AUTH_FORM = (
+    '<details class="zap-auth"><summary>Credentials (optional)</summary>'
+    '<div class="zap-auth-grid">'
+    '<label>Username / e-mail<input id="zap-user" type="text" autocomplete="off" spellcheck="false"></label>'
+    '<label>Password<input id="zap-pass" type="password" autocomplete="new-password"></label>'
+    '<label class="wide">Login page URL<input id="zap-login" type="url" autocomplete="off" '
+    'spellcheck="false" placeholder="empty = find the login form automatically"></label>'
+    '<label class="wide">Session cookie<input id="zap-cookie" type="text" autocomplete="off" '
+    'spellcheck="false" placeholder="name=value; name2=value2 (instead of a login)"></label>'
+    '</div><div class="zap-auth-note">Used for this run only and not saved. ZAP opens the login '
+    'page in headless Firefox, fills the fields and checks that the session works.</div></details>'
+    '<div class="zap-warn">Active scan: sends attack payloads and submits forms. '
+    'Run it only against targets you are authorized to test.</div>')
+
+
 def _section_scans(scan_map: dict, network: dict) -> str:
     cards = []
     for t, icon, label, skey, mkey, desc in SCAN_UI:
@@ -5484,6 +6606,8 @@ def _section_scans(scan_map: dict, network: dict) -> str:
             elif st.get("status") == "partial":
                 resline += ' · in progress'
         detail = _network_table(network) if (t == "network" and ran) else ""
+        if t == "zap":
+            detail = _ZAP_AUTH_FORM
         view = ""
         if _SCAN_SECTION.get(t) and ran:
             view = (f'<a class="scan-view" style="font-size:12px;color:var(--accent2,#8ab4ff);'
@@ -5491,7 +6615,7 @@ def _section_scans(scan_map: dict, network: dict) -> str:
         run_label = "Re-run" if ran else "Run"
         cards.append(
             f'<div class="scan-card" id="scard-{t}">'
-            f'<h4>{icon} {_e(label)}<span class="nav-cnt {bcls}" id="cbadge-{t}" '
+            f'<h4>{_ico(icon)} {_e(label)}<span class="nav-cnt {bcls}" id="cbadge-{t}" '
             f'style="margin-left:auto">{btxt}</span></h4>'
             f'<div class="scan-desc">{_e(desc)}</div>'
             f'<div class="scan-res" id="sres-{t}">{resline}</div>'
@@ -5505,9 +6629,10 @@ def _section_scans(scan_map: dict, network: dict) -> str:
 
     intro = (
         '<div class="cat-desc" style="margin-bottom:6px">'
-        'Recon collects subdomains, URLs, technology and ports, then writes this report. '
-        'These cards are the slow tests — JS analysis, API discovery, XSS, template scan, open '
-        'redirect, CORS, takeover and cloud buckets — run one at a time against that corpus. '
+        'Recon collects subdomains, URLs, technology, ports, security posture and threat '
+        'intelligence, then writes this report. The other cards are the slow tests — JS analysis, '
+        'API discovery, XSS, template scan, open redirect, CORS, takeover and cloud buckets — run '
+        'one at a time against that corpus. '
         'Each writes back into this report; the page reloads when a scan finishes.</div>'
         '<div style="font-size:11px;color:var(--muted);margin-bottom:4px">'
         'Requires the report to be open through the local bridge '
@@ -5516,7 +6641,7 @@ def _section_scans(scan_map: dict, network: dict) -> str:
 
     return (f'<div id="s-scans" class="section">'
             f'<div class="sec-hdr"><div class="sec-hdr-inner"><div>'
-            f'<h2>🎯 Scan Center</h2>'
+            f'<h2>Scan Center</h2>'
             f'<p class="sec-sub">On-demand active scans &middot; one click each</p>'
             f'</div></div></div>'
             f'{intro}<div class="scan-grid">{"".join(cards)}</div></div>')
@@ -5994,6 +7119,9 @@ def build_report(scan_dir, target: str, summary: dict = None) -> Path:
     api      = _parse_api(scan_dir)            # v6.13+: CORS / Takeover / Bucket
     network  = _parse_network(scan_dir)        # v9.4: stage14 naabu/nmap ports
     oredir   = _parse_openredirect(scan_dir)    # v9.4: stage15 open-redirect
+    posture  = _parse_posture(scan_dir)         # v10: stage16 headers / TLS / e-mail DNS
+    cti      = _parse_cti(scan_dir)             # v10: stage17 threat intelligence
+    zap      = _parse_zap(scan_dir)             # v10: stage18 OWASP ZAP active scan
     scan_map = _scan_status_map(smry_json)      # v9.4: on-demand scan status
     # A refresh mid-scan reads per-URL result files before SUMMARY is marked done.
     if xss.get("findings"):
@@ -6006,13 +7134,24 @@ def build_report(scan_dir, target: str, summary: dict = None) -> Path:
     except Exception:
         _st_stages = {}
     _stage_num = {"stage6": "6", "stage7": "7", "stage10": "10", "stage12": "12",
-                  "stage13": "13", "stage14": "14", "stage15": "15"}
+                  "stage13": "13", "stage14": "14", "stage15": "15", "stage16": "16", "stage17": "17"}
     for _t, _icon, _label, _skey, _mkey, _desc in SCAN_UI:
         _rec = _st_stages.get(_stage_num.get(_skey, "")) or {}
         if _rec.get("duration_sec") and not (scan_map.get(_t) or {}).get("duration"):
             scan_map[_t]["duration"] = _rec["duration_sec"]
     ai       = _parse_ai(scan_dir)             # v9.1: saved AI analysis, if any
     vuln_map = _build_vuln_map(nuc, xss, extra, oredir)   # feeds the Threat Map's severity layer
+    findings = _collect_findings(nuc, xss, oredir, js, extra, posture, cti, zap)
+    assess   = _assessment(target, ts, findings, smry_json, scan_dir, subs, alive, urls, network, cti)
+    try:
+        _write_exports(scan_dir, assess, findings, _RX_VER)
+    except OSError as _ex:
+        print(f"[!] findings exports not written: {_ex}")
+    top_sev = findings[0]["sev"] if findings else ""
+    resume_meta = smry_json.get("resume") if isinstance(smry_json.get("resume"), dict) else {}
+    state_badge = (_badge("STOPPED EARLY", "orange") if not resume_meta.get("completed", True)
+                   else _badge("SCAN COMPLETE", "green"))
+    scans_ran = sum(1 for v in scan_map.values() if (v or {}).get("ran"))
     extra_vuln_n = (sum(1 for r in extra.get("cors", []) if r.get("vulnerable")) +
                     sum(1 for r in extra.get("takeover", []) if r.get("vulnerable")) +
                     sum(1 for r in extra.get("buckets", []) if r.get("public_listing")))
@@ -6026,18 +7165,19 @@ def build_report(scan_dir, target: str, summary: dict = None) -> Path:
         else:
             cnt_html = ""
         return (f'<a class="nav-a" data-sid="{_e(sid)}" onclick="showSection(\'{_e(sid)}\',this)">'
-                f'<span class="nav-ico">{icon}</span>{_e(label)}{cnt_html}</a>')
+                f'<span class="nav-ico">{_ico(icon)}</span>{_e(label)}{cnt_html}</a>')
 
     sidebar = f'''<div class="sb-brand">
   <div class="sb-logo">
-    <div class="sb-logo-mark">⚡</div>
-    <h1>Recon<span>X</span></h1>
+    <div class="sb-logo-mark">{_ico("target", 18)}</div>
+    <h1 class="no-i18n">Recon<span>X</span></h1>
   </div>
   <div class="sb-target">{_e(target)}</div>
-  <div class="sb-ts">📅 {_e(ts)}</div>
 </div>
 <div class="nav-grp"><div class="nav-lbl">Overview</div>
   {_nav("🏠","Dashboard","overview")}
+  {_nav("file","Executive Summary","summary")}
+  {_nav("⚠️","Findings","findings", len(findings), {"critical":"red","high":"red","medium":"orange"}.get(top_sev))}
   {_nav("🧭","Site Map","sitemap")}
   {_nav("🗺️","Threat Map","threatmap", len(subs["all"]))}
 </div>
@@ -6051,30 +7191,37 @@ def build_report(scan_dir, target: str, summary: dict = None) -> Path:
   {_nav("🔀","Proxy","proxy", len(urls.get("_all") or urls.get("_collected") or []))}
   {_nav("⚙️","Parameters","params")}
   {_nav("📂","Categorised","categorised")}
-  {_nav("🔑","JS Secrets","js", len(js.get("secrets",[])), "purple")}
   {_nav("⚡","API Discovery","api", len(api.get("probes",[])) + sum(len(v) for v in api.get("found",{}).values()))}
-  {_nav("⚙️","Tech Priority","tech", len(tech), "blue")}
+  {_nav("🧩","Tech Priority","tech", len(tech), "blue")}
 </div>
-{_scan_sidebar(scan_map)}
-<div class="nav-grp"><div class="nav-lbl">Scan results</div>
+<div class="nav-grp"><div class="nav-lbl">Scans</div>
+  {_nav("🎯","Scan Center","scans", f"{scans_ran}/{len(SCAN_UI)}")}
   {_nav("🧨" if not nuc.get("meta",{}).get("tool_failed") else "⚠️","Templates","nuclei", len(nuc.get("findings",[])) if not nuc.get("meta",{}).get("tool_failed") else "ERR", "red")}
   {_nav("💥" if not xss.get("meta",{}).get("tool_failed") else "⚠️","XSS","xss", len(xss.get("findings",[])) if not xss.get("meta",{}).get("tool_failed") else "ERR", "orange" if not xss.get("meta",{}).get("tool_failed") else "red")}
   {_nav("↪️","Open Redirect","openredirect", len(oredir.get("findings",[])) if oredir else None, "red" if (oredir.get("findings") if oredir else None) else None)}
+  {_nav("crosshair","ZAP","zap", len([f for f in findings if f["kind"] == "zap"]) if zap else None, "red" if any(f["kind"] == "zap" and f["sev"] in ("critical", "high") for f in findings) else None)}
+  {_nav("🔑","JS Secrets","js", len(js.get("secrets",[])), "purple")}
   {_nav("🛡️","Extra Checks","extra", extra_vuln_n, "red" if extra_vuln_n else None)}
+</div>
+<div class="nav-grp"><div class="nav-lbl">Exposure</div>
+  {_nav("🛡️","Security Posture","posture", len([f for f in findings if f["kind"] == "posture"]) if posture else None, "orange")}
+  {_nav("eye","Threat Intel","cti", len([f for f in findings if f["kind"] == "intel"]) if cti else None, "orange")}
 </div>
 <div class="nav-grp"><div class="nav-lbl">Analysis</div>
   {_nav("✨","AI Analysis","ai", len(ai.get("leads") or []) if ai else None, "purple")}
 </div>
 <hr class="nav-hr">
 <div class="sb-hint">
-  <kbd>/</kbd> to search &nbsp;·&nbsp; Virtual scroll<br>
-  Professional Edition v{_RX_VER}
+  <kbd>/</kbd> or <kbd>Ctrl K</kbd> to search<br>
+  ReconX v{_RX_VER}
 </div>'''
 
     sections = "".join([
         _section_overview(target, ts, recon, subs, alive, urls, smry_json,
                           nuc=nuc, xss=xss, js=js, tech=tech, extra=extra,
-                          scan_dir=scan_dir, oredir=oredir),
+                          scan_dir=scan_dir, oredir=oredir, findings=findings),
+        _section_summary(assess, findings),
+        _section_findings(findings),
         _section_sitemap(target, recon, alive, tech, network, vuln_map=vuln_map),
         _section_threatmap(target, subs, alive, vuln_map=vuln_map, recon=recon, network=network),
         _section_recon(recon),
@@ -6092,48 +7239,73 @@ def build_report(scan_dir, target: str, summary: dict = None) -> Path:
         _section_api(api),
         _section_js(js),
         _section_tech(tech),
+        _section_posture(posture, findings),
+        _section_cti(cti, findings),
+        _section_zap(zap, findings),
         _section_ai(ai, scan_dir),
+        _print_findings(findings),
     ])
 
-    # ── Export Button HTML (fixed top-right) ──────────────────────────────────
-    export_html = '''<!-- Export Button (fixed top-right) -->
-<div class="export-btn-wrap">
-  <div class="theme-switch" role="group" aria-label="Report theme">
-    <button type="button" class="theme-btn" data-theme-set="light" onclick="setReportTheme('light')">White</button>
-    <button type="button" class="theme-btn on" data-theme-set="dark" aria-pressed="true" onclick="setReportTheme('dark')">Dark</button>
+    # ── Top bar: where you are, scan state, search, theme, export ───────────
+    topbar_html = f'''<header class="topbar">
+  <div class="tb-left">
+    <span class="tb-crumb" id="tb-crumb">Dashboard</span>
+    <span class="tb-sep">/</span>
+    <span class="tb-target">{_e(target)}</span>
+    <span class="tb-ts">{_e(ts)}</span>
   </div>
-  <button class="export-btn" onclick="toggleExportMenu()" id="export-main-btn">
-    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-    Export Report
-    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>
-  </button>
-</div>
-<div class="export-dropdown" id="export-dropdown">
-  <button class="export-opt" onclick="exportFullHTML()">
-    <span class="export-opt-icon">📄</span>
-    <div>
-      <div>Save as HTML</div>
-      <div class="export-opt-desc">Full interactive report &middot; offline</div>
+  <div class="tb-right">
+    <span class="tb-state">{state_badge}</span>
+    <button type="button" class="tb-search" onclick="rxOpenPalette()" aria-label="Search">{_ico("search", 14)}<span>Search</span><kbd>Ctrl K</kbd></button>
+    <div class="theme-switch" role="group" aria-label="Report theme">
+      <button type="button" class="theme-btn on" data-theme-set="light" aria-pressed="true" onclick="setReportTheme('light')">Light</button>
+      <button type="button" class="theme-btn" data-theme-set="dark" onclick="setReportTheme('dark')">Dark</button>
     </div>
-  </button>
-  <button class="export-opt" onclick="printReport()">
-    <span class="export-opt-icon">🖨️</span>
-    <div>
-      <div>Print / Save as PDF</div>
-      <div class="export-opt-desc">Browser print dialog</div>
+    <div class="theme-switch no-i18n" role="group" aria-label="Report language">
+      <button type="button" class="lang-btn" data-lang-set="tr" lang="tr" title="Türkçe" onclick="rxSetLang('tr')">TR</button>
+      <button type="button" class="lang-btn on" data-lang-set="en" lang="en" aria-pressed="true" title="English" onclick="rxSetLang('en')">EN</button>
     </div>
-  </button>
-  <button class="export-opt" onclick="copyReportLink()">
-    <span class="export-opt-icon">🔗</span>
-    <div>
-      <div>Copy file path</div>
-      <div class="export-opt-desc">Share local file location</div>
+    <div class="tb-export">
+      <button class="export-btn" onclick="toggleExportMenu()" id="export-main-btn">{_ico("upload", 14)}<span>Export</span></button>
+      <div class="export-dropdown" id="export-dropdown">
+        <button class="export-opt" onclick="exportFullHTML()">
+          <span class="export-opt-icon">{_ico("file")}</span>
+          <div><div>Save as HTML</div><div class="export-opt-desc">Full interactive report &middot; offline</div></div>
+        </button>
+        <button class="export-opt" onclick="fxExport('json')">
+          <span class="export-opt-icon">{_ico("code")}</span>
+          <div><div>Findings JSON</div><div class="export-opt-desc">With triage status and notes</div></div>
+        </button>
+        <button class="export-opt" onclick="fxExport('csv')">
+          <span class="export-opt-icon">{_ico("file")}</span>
+          <div><div>Findings CSV</div><div class="export-opt-desc">Spreadsheet / ticket import</div></div>
+        </button>
+        <button class="export-opt" onclick="fxExport('md')">
+          <span class="export-opt-icon">{_ico("file")}</span>
+          <div><div>Markdown report</div><div class="export-opt-desc">Summary and findings, false positives left out</div></div>
+        </button>
+        <button class="export-opt" onclick="printReport()">
+          <span class="export-opt-icon">{_ico("printer")}</span>
+          <div><div>Print / Save as PDF</div><div class="export-opt-desc">Executive summary and detailed findings</div></div>
+        </button>
+        <button class="export-opt" onclick="copyReportLink()">
+          <span class="export-opt-icon">{_ico("link")}</span>
+          <div><div>Copy file path</div><div class="export-opt-desc">Share local file location</div></div>
+        </button>
+      </div>
     </div>
-  </button>
-</div>'''
+  </div>
+</header>'''
+
+    drawer_html = ('<div class="drawer-scrim" id="fd-scrim" onclick="fdClose()"></div>'
+                   '<aside class="drawer" id="fd-drawer" aria-hidden="true" aria-label="Finding detail">'
+                   '<div class="drawer-hd"><span id="fd-sev"></span><span class="f-kind" id="fd-kind-l"></span>'
+                   '<button type="button" class="btn-sm" style="margin-left:auto" onclick="fdClose()">Close</button></div>'
+                   '<div class="drawer-bd" id="fd-bd"></div></aside>'
+                   f'<script>window._FINDINGS={_safe_json(findings)};window._ASSESS={_safe_json({k: assess[k] for k in ("target", "generated", "started", "ended", "complete", "level", "stats", "not_run", "partial")})};</script>')
 
     page = f"""<!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="light">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -6143,17 +7315,18 @@ try{{var __rxTheme=localStorage.getItem('reconx-report-theme');if(__rxTheme==='d
 </script>
 <style>{_CSS}</style>
 </head>
-<body data-scan="{_e(target)}">
+<body data-scan="{_e(target)}" data-session="{_e(scan_dir.name)}">
 <button class="sb-toggle" id="sb-toggle-btn" onclick="toggleSidebar()" aria-label="Toggle menu">
   <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
 </button>
 <div class="sb-scrim" onclick="toggleSidebar()"></div>
 <nav class="sidebar">{sidebar}</nav>
 <main class="main">
+{topbar_html}
 {sections}
 <div class="footer">
-  ReconX Professional Edition v{_RX_VER} &nbsp;&middot;&nbsp; {_e(target)} &nbsp;&middot;&nbsp; {_e(ts)}<br>
-  Use only on authorized targets under a valid bug bounty program.
+  ReconX v{_RX_VER} &nbsp;&middot;&nbsp; {_e(target)} &nbsp;&middot;&nbsp; {_e(ts)}<br>
+  Confidential &middot; prepared for the authorized assessment of this target only.
 </div>
 </main>
 <div id="scan-dock" hidden>
@@ -6173,9 +7346,11 @@ try{{var __rxTheme=localStorage.getItem('reconx-report-theme');if(__rxTheme==='d
   </div>
   <pre class="scan-console" id="scan-console"></pre>
 </div>
-{export_html}
-<script src="https://cdnjs.cloudflare.com/ajax/libs/d3/7.9.0/d3.min.js"></script>
+{drawer_html}
+{_d3_script()}
 <script>{_JS}</script>
+<script>window._I18N_TR={_safe_json(reconx_i18n.TR)};window._I18N_RE={_safe_json(reconx_i18n.TR_RE)};window._I18N_WORDS={_safe_json(reconx_i18n.TR_WORDS)};</script>
+<script>{reconx_i18n.RUNTIME_JS}</script>
 </body>
 </html>"""
 

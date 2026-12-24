@@ -141,6 +141,11 @@ def classify(value: str, context: str = "") -> tuple[str, str]:
             return REAL, "unrecognised value the code itself labels as a secret"
         if len(v) >= 24 and re.search(r"(?i)(secret|token|bearer|credential)", ctx):
             return UNKNOWN, "unrecognised value under a secret-like label"
+        # A dictionary word or a camelCase / snake_case identifier ("required",
+        # "loginForm") is what JS frameworks put next to key-like names; it is
+        # never a credential and only buried real candidates in the report.
+        if len(v) < 8 or re.fullmatch(r"[A-Za-z_\-]+", v):
+            return FALSE, "plain word or identifier, not credential-shaped"
         return UNKNOWN, "no rule matched"
     except Exception:
         return UNKNOWN, "classifier error"
@@ -182,7 +187,7 @@ def _j(*parts: str) -> str:
 
 
 # ── self-test ────────────────────────────────────────────────────────────────
-# The same 20 cases the model was measured against, so a rule change that
+# The 20 cases the model was measured against, plus later regressions, so a rule change that
 # regresses one of them is caught immediately: python3 reconx_secrets.py --self-test
 _CASES = [
     ("AWS access key",        _j("AKIA", "IOSFODNN7EXAMPLE"),
@@ -202,6 +207,7 @@ _CASES = [
     ("Firebase web apiKey",   "AIzaSyB000000000000000000000000000000",
      "firebase.initializeApp({apiKey:'AIzaSy...',authDomain:'x.firebaseapp.com'})", PUBLIC),
     ("minified variable",     "a8f3Kd0LmNq", "var a8f3Kd0LmNq=function(e){return e+1}", UNKNOWN),
+    ("plain word",            "required", "rules:{password:'required'}", FALSE),
     ("GitHub PAT",            _j("ghp", "_000000000000000000000000000000000000"),
      "Authorization:'token ghp_...'", REAL),
     ("SendGrid key",          _j("SG", ".aBcDeFgHiJkLmNoPqR.sTuVwXyZ0123456789abcdefghijklmnop"),
